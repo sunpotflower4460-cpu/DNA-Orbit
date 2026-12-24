@@ -17,7 +17,7 @@ namespace dnaorbit::ui
         return juce::String (juce::CharPointer_UTF8 (utf8Literal));
     }
 
-    /** Shared colour palette + rotary slider styling for DNA Orbit. */
+    /** Shared colour palette and control styling for DNA Orbit. */
     class DnaLookAndFeel : public juce::LookAndFeel_V4
     {
     public:
@@ -28,13 +28,36 @@ namespace dnaorbit::ui
         static juce::Colour centreLockedColour() { return juce::Colours::white; }
         static juce::Colour centreDriftColour()  { return juce::Colour::fromRGB (255, 150, 40); }    // orange
         static juce::Colour backgroundColour()   { return juce::Colour::fromRGB (6, 10, 22); }       // near-black navy
-        static juce::Colour panelColour()        { return juce::Colour::fromRGB (14, 18, 34); }
-        static juce::Colour textColour()         { return juce::Colour::fromRGB (200, 210, 225); }
-        static juce::Colour warningColour()      { return juce::Colour::fromRGB (235, 70, 60); }
+        static juce::Colour panelColour()        { return juce::Colour::fromRGB (17, 23, 42); }
+        static juce::Colour controlColour()      { return juce::Colour::fromRGB (31, 40, 66); }
+        static juce::Colour outlineColour()      { return juce::Colour::fromRGB (62, 76, 112); }
+        static juce::Colour textColour()         { return juce::Colour::fromRGB (212, 221, 235); }
+        /** Secondary text. Still above 4.5:1 against the panel. */
+        static juce::Colour dimTextColour()      { return juce::Colour::fromRGB (146, 159, 184); }
+        static juce::Colour warningColour()      { return juce::Colour::fromRGB (255, 118, 104); }
+
+        /**
+         * A Slider property: the 0-1 position its value arc grows from. Without
+         * it the arc starts at the minimum; Output uses it to grow from 0 dB.
+         */
+        static constexpr const char* arcOriginProperty = "arcOrigin";
 
         void drawRotarySlider (juce::Graphics&, int x, int y, int width, int height,
                                 float sliderPosProportional, float rotaryStartAngle, float rotaryEndAngle,
                                 juce::Slider&) override;
+        juce::Label* createSliderTextBox (juce::Slider&) override;
+
+        void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown,
+                           int buttonX, int buttonY, int buttonW, int buttonH, juce::ComboBox&) override;
+        void positionComboBoxText (juce::ComboBox&, juce::Label&) override;
+        void drawPopupMenuSectionHeader (juce::Graphics&, const juce::Rectangle<int>&, const juce::String&) override;
+
+        void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
+                                   bool isHighlighted, bool isDown) override;
+        void drawToggleButton (juce::Graphics&, juce::ToggleButton&, bool isHighlighted, bool isDown) override;
+
+        juce::Rectangle<int> getTooltipBounds (const juce::String&, juce::Point<int>, juce::Rectangle<int>) override;
+        void drawTooltip (juce::Graphics&, const juce::String&, int width, int height) override;
 
         /**
          * Name of a font family that actually carries Japanese glyphs.

@@ -2,12 +2,14 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
+#include <array>
 #include <atomic>
 
 #include "OrbitMath.h"
 #include "OnePoleLowPass.h"
 #include "StereoUtilities.h"
 #include "CrossoverFilter.h"
+#include "FractionalDelay.h"
 
 namespace dnaorbit::dsp
 {
@@ -66,7 +68,7 @@ namespace dnaorbit::dsp
             float stereoPreserve01 = 0.0f;
 
             /**
-             * Linkwitz-Riley crossover point in Hz splitting input into a
+             * Crossover point in Hz (see BassSplitter) splitting input into a
              * low band (kept as a direct, non-orbiting, stereo-image-
              * preserving anchor) and a high band (which alone feeds the
              * strands/Core/Stereo-Preserve-bed). At the range minimum
@@ -98,18 +100,20 @@ namespace dnaorbit::dsp
              * only mode that existed before this parameter did, so it needed
              * no schema bump). 1 = Retrigger (resets to startPhaseDeg only
              * when hostIsPlaying transitions false -> true). 2 = Host Lock
-             * (phase tracks the host's PPQ position directly, converging
-             * over ~30ms rather than snapping, so ordinary per-block drift
-             * and genuine transport jumps - loops, scrubs - are both handled
-             * by the same mechanism). See process() and
-             * docs/commercial-upgrade/decisions/ADR-007-host-phase-lock.md.
+             * (phase tracks the host's PPQ position directly; small errors
+             * decay with a 30ms time constant, transport jumps - loops,
+             * scrubs - crossfade to the new position over 30ms). See
+             * beginBlockTransport() and ADR-007 / ADR-017.
              */
             int phaseMode = 0;
 
             /** Degrees; used by Retrigger and Host Lock only. */
             float startPhaseDeg = 0.0f;
 
-            /** True = clockwise (this engine's original, positive-increment direction). */
+            /**
+             * True = clockwise (this engine's original, positive-increment
+             * direction). Applies in every phase mode.
+             */
             bool clockwise = true;
 
             /**
@@ -124,11 +128,24 @@ namespace dnaorbit::dsp
             /** Host transport's current PPQ position (block start), for Host Lock. */
             double hostPpqPosition = 0.0;
 
+            /**
+             * False when the host is playing but reports no PPQ position: Host
+             * Lock then free-runs instead of pinning the orbit to PPQ 0.
+             */
+            bool hostHasPpq = true;
+
+            /**
+             * Host tempo in quarter notes per second, so Host Lock can advance
+             * its target WITHIN a block (an offline bounce may use very large
+             * ones). 0 = unknown: rateHz is used instead.
+             */
+            double hostBeatsPerSecond = 0.0;
+
             /** Host transport play state, for Retrigger and Host Lock. */
             bool hostIsPlaying = false;
 
             /**
-             * In-plugin Soft Bypass, independent of the host's own Bypass.
+             * Soft Bypass, which is also the host's Bypass (ADR-018).
              * false (default) is this engine's normal processing - no
              * schema bump needed. When true, process() still runs the full
              * effect chain every block (nothing freezes) and crossfades the
@@ -168,11 +185,11 @@ namespace dnaorbit::dsp
          * already be cleared by the caller.
          *
          * If called before prepare() (a host contract violation, but hosts do
-         * have bugs), this is a safe no-op rather than touching the delay
-         * lines: juce::dsp::DelayLine's internal buffer has zero channels
-         * until prepare() sizes it, and AudioBuffer::setSample's bounds check
-         * is assertion-only, so writing to channel 0 of a zero-channel buffer
-         * would dereference an invalid pointer in a Release build.
+         * have bugs), or with fewer than 2 channels, this is a safe no-op.
+         *
+         * The output does not depend on how the host slices time into blocks:
+         * all control-rate work runs on its own fixed grid (controlInterval),
+         * which carries over from one block to the next.
          */
         void process (juce::AudioBuffer<float>& buffer, int numInputChannels) noexcept;
 
@@ -204,14 +221,82 @@ namespace dnaorbit::dsp
 
             /** Output RMS (0..1-ish), used to make the visuals react to the audio. */
             float outputRms = 0.0f;
-            /** L/R correlation of the output: +1 = mono, 0 = uncorrelated, -1 = out of phase. */
+            /** L/R correlation of the output (~100ms average): +1 = mono, 0 = uncorrelated, -1 = out of phase. */
             float correlation = 1.0f;
         };
+
+        /** Highest output sample magnitude per channel since the last call. Single consumer: the editor's meter. */
+        struct Peaks { float left = 0.0f, right = 0.0f; };
+        Peaks takeOutputPeaks() noexcept
+        {
+            return { uiPeakL.exchange (0.0f, std::memory_order_relaxed),
+                     uiPeakR.exchange (0.0f, std::memory_order_relaxed) };
+        }
 
         VisualState getVisualState() const noexcept;
 
     private:
         void applyParameters (const Parameters& p, bool snapImmediately) noexcept;
+
+        /**
+         * Everything expensive (trig, exp, pow, the loudness model) is
+         * evaluated once per controlInterval samples at the END of the
+         * interval, and interpolated linearly per sample. At the maximum
+         * 4 Hz orbit and 48 kHz one interval is 0.008 rad, so the
+         * interpolation error is below 1e-5 - while the engine costs a
+         * fraction of evaluating everything per sample. See ADR-017.
+         */
+        static constexpr int controlInterval = 16;
+
+        enum Control
+        {
+            strandAToL, strandAToR, strandBToL, strandBToR, ///< pan x strand gain x wet makeup
+            backGainA, backGainB, coefficientA, coefficientB, delaySamplesA, delaySamplesB,
+            coreGain, bedGain, bassAmount, nullCoreControl,
+            dryGain, wetGain, bypassAmount, monoAmount,
+            numControls
+        };
+        using ControlFrame = std::array<float, (std::size_t) numControls>;
+
+        /** Current values of the smoothed parameters that only computeControls() needs. */
+        struct Geometry
+        {
+            float radius = 0.8f, depth = 0.55f, symmetry = 1.0f, twistMs = 5.0f, core = 0.0f,
+                  mix = 0.35f, output = 1.0f, nullCore = 0.0f, autoGain = 1.0f, preserve = 0.0f,
+                  bypass = 0.0f, mono = 0.0f, bass = 0.0f,
+                  backAttenDb = 4.0f, backCutoffHz = 5000.0f, backDelayMs = 8.0f;
+        };
+
+        void readSmoothers (int samplesToAdvance) noexcept;
+        ControlFrame computeControls() const noexcept;
+        void updateMixLawEstimate() noexcept;
+        void beginBlockTransport() noexcept;
+        void beginControlInterval() noexcept;
+        void jumpOrbitTo (double newThetaA) noexcept;
+        void advanceStrandB (double orbitStep, double sharedStep) noexcept;
+        void renderSpan (float* left, float* right, bool stereoIn, int numSamples) noexcept;
+        void publishVisualState() noexcept;
+        void publishMeters (const juce::AudioBuffer<float>& buffer) noexcept;
+
+        Geometry     geometry;
+        ControlFrame current {}, step {}, target {};
+        int  samplesLeftInInterval = 0;
+        bool controlsPrimed = false;    ///< false until the first interval after prepare()/reset()
+
+        // The increments applied by the interval in progress, so the UI can be
+        // given the orbit position "now" rather than at the interval's end.
+        double intervalStepA = 0.0, intervalStepPhi = 0.0;
+
+        /**
+         * After a transport jump the previous read positions/gains stay alive
+         * as a "ghost" and crossfade out. Sweeping the delay across the jump
+         * instead would be heard as a pitch chirp.
+         */
+        ControlFrame ghost {};
+        int ghostRemaining = 0, ghostTotal = 1;
+        static constexpr double jumpCrossfadeSeconds = 0.03;
+        /** Host Lock errors above this (radians) are transport jumps, not drift. */
+        static constexpr double jumpThreshold = 0.15;
 
         double sampleRate = 44100.0;
         bool   isPrepared = false;
@@ -231,7 +316,10 @@ namespace dnaorbit::dsp
 
         /** Host Phase Lock: Retrigger detects the false->true edge of this. */
         bool wasHostPlaying = false;
-        static constexpr double hostLockCorrectionTimeConstantSeconds = 0.03; // within the 20-50ms spec window
+        static constexpr double hostLockTimeConstantSeconds = 0.03; // within the 20-50ms spec window
+
+        // Meter state (audio thread only).
+        double meterLL = 0.0, meterRR = 0.0, meterLR = 0.0;
 
         // Fixed-duration linear resync ramp used when Symmetry returns to 100%
         // (see process()). Bounded and deterministic, unlike an exponential
@@ -257,51 +345,52 @@ namespace dnaorbit::dsp
         /** 0 = normal stereo, 1 = fully folded to mono. ~30ms ramp. */
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> monoPreviewSmoothed;
 
-        bool  nullCoreTarget = false;
+        // Character and Bass Anchor.
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> backAttenSmoothed, backCutoffSmoothed, backDelaySmoothed;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bassAnchorHzSmoothed, bassAmountSmoothed;
 
         /**
          * Slow (~200ms) running estimate of Dry/Wet correlation, used by the
-         * correlation-aware Mix Law (see process()) to cancel the loudness
-         * bump that an equal-power Dry/Wet blend produces when Dry and Wet
-         * are substantially correlated (e.g. Core-heavy, low-Radius/Depth
-         * settings where Wet resembles Dry). A single one-pole time constant
-         * rather than the spec's separate attack/release: correlation is a
-         * statistical estimate, not a transient envelope to catch fast and
-         * release slowly, and a single conservative constant is simpler and
-         * already avoids pumping (see corrCoefficient in prepare()).
+         * correlation-aware Mix Law (see computeControls()) to cancel the
+         * loudness bump that an equal-power Dry/Wet blend produces when Dry
+         * and Wet are substantially correlated (e.g. Core-heavy, low-Radius/
+         * Depth settings where Wet resembles Dry). A single one-pole time
+         * constant rather than the spec's separate attack/release: correlation
+         * is a statistical estimate, not a transient envelope.
          */
         float corrDryPowState = 0.0f;
         float corrWetPowState = 0.0f;
         float corrCrossState = 0.0f;
-        float corrCoefficient = 0.0f;
+        float corrCoefficient = 0.0f;           ///< per controlInterval
+        double sumDry = 0.0, sumWet = 0.0, sumCross = 0.0;
+        int    numAccumulated = 0;
         static constexpr double correlationTimeConstantSeconds = 0.2;
         static constexpr float  maxMixLawCorrectionDb = 3.0f; // +/-3dB, per spec
 
-        // Bass Anchor: one crossover per input channel. Coefficients are
-        // recomputed at most once per block (see applyParameters()), not
-        // per-sample - a Butterworth biquad coefficient recalculation is
-        // heavy enough that doing it every sample would be wasteful for a
-        // parameter nobody automates at audio rate (see the CPU-optimization
-        // guidance to move filter-coefficient updates to control rate).
-        LinkwitzRileyCrossover bassAnchorL, bassAnchorR;
-        bool  bassAnchorBypassed = true;
+        // Bass Anchor: one splitter per input channel. Skipped entirely while
+        // its amount is zero ("Off"), which keeps that path bit-exact.
+        BassSplitter bassAnchorL, bassAnchorR;
+        bool bassActive = false;
 
-        // Host Phase Lock: read once per block in applyParameters(), like
-        // Bass Anchor and Character - none of these need per-sample
-        // smoothing (phaseMode is a discrete switch; the host-lock
-        // correction below already converges smoothly on its own).
+        // Host transport: read once per block in applyParameters().
         int    currentPhaseMode = 0;
         float  currentStartPhaseDeg = 0.0f;
         bool   currentClockwise = true;
         double currentHostCycleBeats = 4.0;
         double currentHostPpqPosition = 0.0;
+        double currentHostBeatsPerSecond = 0.0;
+        bool   currentHostHasPpq = true;
         bool   currentHostIsPlaying = false;
+
+        // Host Lock: the PPQ-derived angle at the next sample to be rendered.
+        bool   hostLockActive = false;
+        double hostTheta = 0.0;
+        double hostIncrement = 0.0;     ///< radians per sample
+        double hostLockDecay = 0.0;     ///< error remaining after one controlInterval
 
         // Per-strand processing chains.
         OnePoleLowPass lowPassA, lowPassB;
-        juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayA { 1 << 14 };
-        juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayB { 1 << 14 };
-        float maxDelaySamplesStored = 0.0f;
+        FractionalDelay delayA, delayB;
 
         static constexpr float strandGain       = 0.5f;
         static constexpr float frontCutoffHz     = 19000.0f;
@@ -309,20 +398,6 @@ namespace dnaorbit::dsp
         static constexpr double symmetryLockThreshold = 0.999;
         static constexpr double resyncDurationSeconds = 0.2; // within the 100-300ms spec window
         static constexpr float  maxWetMakeupGain = 4.0f;     // +12 dB ceiling
-
-        /**
-         * Character (Natural/Vivid/Deep) scales these three together, once
-         * per block in applyParameters() - not per-sample, matching the
-         * Bass Anchor precedent for anything that isn't a plain gain/time
-         * SmoothedValue. The Natural values are exactly this engine's fixed
-         * constants from before Character existed, so the default
-         * reproduces every existing project's sound unchanged; Vivid/Deep
-         * are progressively more coloured from there. See
-         * docs/commercial-upgrade/decisions/ADR-006-character.md.
-         */
-        float maxBackAttenDb = 4.0f;
-        float backCutoffHz   = 5000.0f;
-        float maxBackDelayMs = 8.0f;
 
         // Published for the UI thread; written once per block.
         std::atomic<float> uiThetaA { 0.0f };
@@ -335,6 +410,7 @@ namespace dnaorbit::dsp
         std::atomic<bool>  uiNullCoreOn { false };
         std::atomic<float> uiOutputRms { 0.0f };
         std::atomic<float> uiCorrelation { 1.0f };
+        std::atomic<float> uiPeakL { 0.0f }, uiPeakR { 0.0f };
         std::atomic<double> uiPhaseA { 0.0 };
         std::atomic<float> uiPhi { (float) orbitmath::pi };
 

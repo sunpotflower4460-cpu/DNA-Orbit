@@ -102,13 +102,20 @@ target_sources(DNAOrbit PRIVATE
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/Parameters.h
+    Source/Presets.h
+    Source/AbCompare.h
     Source/dsp/HelixEngine.cpp
     Source/dsp/HelixEngine.h
     Source/dsp/OrbitMath.h
     Source/dsp/OnePoleLowPass.h
+    Source/dsp/CrossoverFilter.h
+    Source/dsp/FractionalDelay.h
     Source/dsp/StereoUtilities.h
     Source/ui/HelixView3D.cpp
     Source/ui/HelixView3D.h
+    Source/ui/ParamSlider.h
+    Source/ui/ReadoutPanel.cpp
+    Source/ui/ReadoutPanel.h
     Source/ui/HelixHistory.h
     Source/ui/Projection3D.h
     Source/ui/SphereSprite.h

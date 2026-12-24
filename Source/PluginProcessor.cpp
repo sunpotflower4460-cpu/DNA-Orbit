@@ -78,6 +78,14 @@ void DNAOrbitAudioProcessor::releaseResources()
     engine.reset();
 }
 
+void DNAOrbitAudioProcessor::reset()
+{
+    // Hosts call this to drop tails (e.g. on a transport stop or before a
+    // bounce); without it the delay lines and crossover would leak the end of
+    // the previous take into the start of the next one.
+    engine.reset();
+}
+
 bool DNAOrbitAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto outSet = layouts.getMainOutputChannelSet();
@@ -91,53 +99,55 @@ bool DNAOrbitAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
     return true;
 }
 
-float DNAOrbitAudioProcessor::resolveRateHz() const noexcept
+DNAOrbitAudioProcessor::HostTransport DNAOrbitAudioProcessor::readHostTransport() const noexcept
 {
-    const bool syncEnabled = syncParam != nullptr && syncParam->load() > 0.5f;
-    const float freeRateHz = rateHzParam != nullptr ? rateHzParam->load() : dnaorbit::params::rateDefaultHz;
-
-    // Each return path below also records which source won, so the editor
-    // can say so rather than leaving an inert Rate knob looking live
-    // (spec 03 §3.1). Relaxed ordering is enough: this is display-only
-    // state with no happens-before relationship to anything else.
-    const auto publish = [this] (RateSource source)
-    {
-        uiRateSource.store (static_cast<int> (source), std::memory_order_relaxed);
-    };
-
-    if (! syncEnabled)
-    {
-        publish (RateSource::freeRunning);
-        return freeRateHz;
-    }
+    HostTransport host;
 
     if (auto* currentPlayHead = getPlayHead())
     {
         if (const auto position = currentPlayHead->getPosition())
         {
+            host.isPlaying = position->getIsPlaying();
+
             if (const auto bpm = position->getBpm())
+                if (std::isfinite (*bpm) && *bpm > 0.0)
+                    host.bpm = *bpm;
+
+            if (const auto ppq = position->getPpqPosition())
             {
-                if (*bpm > 0.0)
-                {
-                    const int divisionIndex = divisionParam != nullptr ? (int) divisionParam->load() : 2;
-                    publish (RateSource::syncedToHost);
-                    return (float) dnaorbit::params::syncedRateHz (*bpm, divisionIndex);
-                }
+                host.ppq = *ppq;
+                host.hasPpq = std::isfinite (*ppq);
             }
+
+            if (const auto timeSig = position->getTimeSignature())
+                if (timeSig->numerator > 0 && timeSig->denominator > 0)
+                    host.quarterNotesPerBar = (double) timeSig->numerator * 4.0 / (double) timeSig->denominator;
         }
     }
 
-    // Host tempo unavailable: fall back safely to the Free Rate. Sync is on
-    // but not doing anything, which the spec also wants shown rather than
-    // hidden - the user would otherwise see "SYNC" and hear free-running.
-    publish (RateSource::syncFallbackNoTempo);
-    return freeRateHz;
+    return host;
 }
 
 dnaorbit::dsp::HelixEngine::Parameters DNAOrbitAudioProcessor::currentParameterSnapshot() const noexcept
 {
+    // (int) of a NaN float is undefined behaviour, so guard before casting
+    // rather than relying on HelixEngine's own clamps, which can only run
+    // after the cast has already happened.
+    const auto choiceIndex = [] (const std::atomic<float>* parameter, int fallback)
+    {
+        const float raw = parameter->load();
+        return std::isfinite (raw) ? (int) raw : fallback;
+    };
+
+    const auto host = readHostTransport();
+    const int  division  = choiceIndex (divisionParam, 2);
+    const bool syncOn    = syncParam->load() > 0.5f;
+    const bool hasTempo  = host.bpm > 0.0;
+
     dnaorbit::dsp::HelixEngine::Parameters p;
-    p.rateHz     = resolveRateHz();
+    p.rateHz = syncOn && hasTempo
+             ? (float) dnaorbit::params::syncedRateHz (host.bpm, division, host.quarterNotesPerBar)
+             : rateHzParam->load();
     p.radius01   = radiusParam->load()   / 100.0f;
     p.depth01    = depthParam->load()    / 100.0f;
     p.symmetry01 = symmetryParam->load() / 100.0f;
@@ -149,47 +159,34 @@ dnaorbit::dsp::HelixEngine::Parameters DNAOrbitAudioProcessor::currentParameterS
     p.autoGain   = autoGainParam->load() > 0.5f;
     p.stereoPreserve01 = stereoPreserveParam->load() / 100.0f;
     p.bassAnchorHz     = bassAnchorHzParam->load();
-    // (int) of a NaN float is undefined behaviour; std::isfinite guards it
-    // before the cast rather than relying on HelixEngine's own clamp, which
-    // can only run after the cast has already happened.
-    const float characterRaw = characterParam->load();
-    p.character        = std::isfinite (characterRaw) ? (int) characterRaw : 0;
-
-    const float phaseModeRaw = phaseModeParam->load();
-    p.phaseMode      = std::isfinite (phaseModeRaw) ? (int) phaseModeRaw : 0;
+    p.character      = choiceIndex (characterParam, 0);
+    p.phaseMode      = choiceIndex (phaseModeParam, 0);
     p.startPhaseDeg  = startPhaseParam->load();
     p.clockwise      = directionParam->load() < 0.5f; // choice index 0 = CW
 
-    // Host Lock needs the host's PPQ position and time signature directly
-    // (not just a derived rate), and Retrigger needs play-state edges -
-    // resolveRateHz() above already queried the playhead for BPM, but reads
-    // it again here rather than threading a shared snapshot through: this
-    // is a cheap query, not I/O, and keeping each concern self-contained is
-    // clearer than a shared-state parameter.
-    if (auto* currentPlayHead = getPlayHead())
-    {
-        if (const auto position = currentPlayHead->getPosition())
-        {
-            p.hostIsPlaying = position->getIsPlaying();
-            // Also published for the editor's Host Lock chip (spec §3.4):
-            // "LOCKED TO SONG" is only truthful while the transport runs.
-            uiHostPlaying.store (p.hostIsPlaying, std::memory_order_relaxed);
+    p.hostIsPlaying      = host.isPlaying;
+    p.hostHasPpq         = host.hasPpq;
+    p.hostPpqPosition    = host.ppq;
+    p.hostBeatsPerSecond = host.bpm / 60.0;
+    p.hostCycleBeats     = dnaorbit::params::divisionIndexToBeats (division, host.quarterNotesPerBar);
 
-            if (const auto ppq = position->getPpqPosition())
-                p.hostPpqPosition = *ppq;
-
-            double quarterNotesPerBar = 4.0;
-            if (const auto timeSig = position->getTimeSignature())
-                quarterNotesPerBar = (double) timeSig->numerator * 4.0
-                                    / (double) juce::jmax (1, timeSig->denominator);
-
-            const int divisionIndex = divisionParam != nullptr ? (int) divisionParam->load() : 2;
-            p.hostCycleBeats = dnaorbit::params::divisionIndexToBeats (divisionIndex, quarterNotesPerBar);
-        }
-    }
+    // Record what actually won, so the editor can say so rather than leaving
+    // an inert Rate knob looking live (spec 03 §3.1). Relaxed ordering is
+    // enough: display-only state with no happens-before relationship.
+    const auto source = p.phaseMode == 2 && host.isPlaying && host.hasPpq ? RateSource::lockedToHost
+                      : ! syncOn  ? RateSource::freeRunning
+                      : hasTempo  ? RateSource::syncedToHost
+                                  : RateSource::syncFallbackNoTempo;
+    uiRateSource.store (static_cast<int> (source), std::memory_order_relaxed);
+    uiEffectiveRateHz.store (source == RateSource::lockedToHost && hasTempo
+                                 ? (float) (p.hostBeatsPerSecond / p.hostCycleBeats) : p.rateHz,
+                             std::memory_order_relaxed);
+    uiHostPlaying.store (host.isPlaying, std::memory_order_relaxed);
 
     p.softBypass = softBypassParam->load() > 0.5f;
-    p.monoPreview = monoPreviewParam->load() > 0.5f;
+    // A monitoring aid must never end up in the delivered file: a Mono Preview
+    // left on by accident is ignored while the host renders offline.
+    p.monoPreview = monoPreviewParam->load() > 0.5f && ! isNonRealtime();
 
     return p;
 }
@@ -212,6 +209,10 @@ void DNAOrbitAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
 void DNAOrbitAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
+    // Only reached by hosts that bypass the plugin without going through
+    // getBypassParameter(); everyone else gets the click-free crossfade.
+    juce::ScopedNoDenormals noDenormals;
+
     const int totalNumInputChannels  = getTotalNumInputChannels();
     const int totalNumOutputChannels = getTotalNumOutputChannels();
     const int numSamples = buffer.getNumSamples();
@@ -303,6 +304,13 @@ void DNAOrbitAudioProcessor::setStateInformation (const void* data, int sizeInBy
         if (auto* bassAnchor = apvts.getParameter (dnaorbit::params::bassAnchorHzID))
             bassAnchor->setValueNotifyingHost (bassAnchor->convertTo0to1 (dnaorbit::params::bassAnchorLegacyHz));
     }
+
+    // Loading is not an edit. copyState() flushes the legacy values above into
+    // the tree now rather than on APVTS's timer, so that clearing really does
+    // leave nothing behind - otherwise the first Ctrl+Z after opening an old
+    // project would "undo" its compatibility settings.
+    apvts.copyState();
+    undoManager.clearUndoHistory();
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

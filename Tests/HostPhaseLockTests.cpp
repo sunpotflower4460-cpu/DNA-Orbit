@@ -33,7 +33,6 @@ namespace
                 pExplicit.hostPpqPosition = 123.456;
                 pExplicit.hostCycleBeats = 3.0;
                 pExplicit.startPhaseDeg = 90.0f;
-                pExplicit.clockwise = false;
 
                 engineDefault.primeParameters (pDefault);
                 engineDefault.setParameters (pDefault);

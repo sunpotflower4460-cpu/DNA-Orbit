@@ -294,19 +294,19 @@ int main (int argc, char** argv)
 
     constexpr double sampleRate = 48000.0;
 
-    // presets[1] = "パッドを回す" (rotate a pad)
+    // "パッドを回す" (rotate a pad)
     // Durations are set from each preset's own revolution time, not picked
     // round: at 0.18Hz one orbit takes 5.6s, so an 8s clip only ever showed
     // 1.4 turns and the earlier vocal clip (6s at 0.13Hz) did not even
     // complete one. Roughly two full revolutions is the minimum for the
     // motion to read as motion rather than as a fixed off-centre image.
-    renderPair (outputDir, "pad_rotate", fillPad, dnaorbit::presets::presets[1], sampleRate, 12.0);
+    renderPair (outputDir, "pad_rotate", fillPad, dnaorbit::presets::named ("パッドを回す"), sampleRate, 12.0);
 
-    // presets[0] = "ボーカルを広げる" (widen a vocal), 0.13Hz -> 7.7s/rev
-    renderPair (outputDir, "vocal_widen", fillVocalish, dnaorbit::presets::presets[0], sampleRate, 16.0);
+    // "ボーカルを広げる" (widen a vocal), 0.13Hz -> 7.7s/rev
+    renderPair (outputDir, "vocal_widen", fillVocalish, dnaorbit::presets::named ("ボーカルを広げる"), sampleRate, 16.0);
 
-    // presets[2] = "ギターに揺らぎ" (add movement to a guitar), 0.11Hz -> 9.1s/rev
-    renderPair (outputDir, "guitar_sway", fillGuitar, dnaorbit::presets::presets[2], sampleRate, 18.0);
+    // "ギターに揺らぎ" (add movement to a guitar), 0.11Hz -> 9.1s/rev
+    renderPair (outputDir, "guitar_sway", fillGuitar, dnaorbit::presets::named ("ギターに揺らぎ"), sampleRate, 18.0);
 
     std::printf ("Done. Files written to: %s\n", outputDir.getFullPathName().toRawUTF8());
     return 0;

@@ -7,7 +7,7 @@
  * Pure, JUCE-free 3D projection maths for the helix view. Kept dependency-free
  * (like dsp/OrbitMath.h) so the geometry can be unit tested headlessly.
  *
- * World space: x = pan (right positive), y = time (up = older),
+ * World space: x = pan (right positive), y = time (up = newer),
  *              z = front/back depth (toward the viewer positive, matching
  *              OrbitMath's z = cos(theta) where theta = 0 is the front).
  */
@@ -145,26 +145,39 @@ namespace dnaorbit::ui
         /** Maps a projected point into component pixels. */
         struct Fit
         {
-            double scale = 1.0;
+            double scale = 1.0;     ///< pixels per unit: heights, radii and depth cues
+            double scaleXPixels = 1.0; ///< pixels per unit of pan
             double originX = 0.0;
             double originY = 0.0;
 
-            double toScreenX (double projectedX) const noexcept { return originX + scale * projectedX; }
+            double toScreenX (double projectedX) const noexcept { return originX + scaleXPixels * projectedX; }
             double toScreenY (double projectedY) const noexcept { return originY + scale * projectedY; }
         };
 
-        static Fit computeFit (double componentWidth, double componentHeight, double marginPx) noexcept
+        /**
+         * paddingWorld reserves room, in world units, for whatever is drawn
+         * AROUND the projected points (sphere radii); marginPx is on top of it.
+         *
+         * A panel wider than the helix stretches the pan axis - and only that
+         * axis, see scaleX - by up to maxPanStretch, instead of leaving the
+         * width empty.
+         */
+        static Fit computeFit (double componentWidth, double componentHeight, double marginPx,
+                               double paddingWorld = 0.0, double maxPanStretch = 1.0) noexcept
         {
             const auto b = computeBounds();
             const double spanX = std::max (b.maxX - b.minX, 1.0e-6);
             const double spanY = std::max (b.maxY - b.minY, 1.0e-6);
+            const double padding = 2.0 * paddingWorld;
 
             const double usableW = std::max (componentWidth  - 2.0 * marginPx, 1.0);
             const double usableH = std::max (componentHeight - 2.0 * marginPx, 1.0);
 
             Fit fit;
-            fit.scale = std::min (usableW / spanX, usableH / spanY);
-            fit.originX = componentWidth  * 0.5 - fit.scale * (b.minX + b.maxX) * 0.5;
+            fit.scale = std::min (usableW / (spanX + padding), usableH / (spanY + padding));
+            fit.scaleXPixels = std::clamp ((usableW - padding * fit.scale) / spanX,
+                                           fit.scale, fit.scale * std::max (1.0, maxPanStretch));
+            fit.originX = componentWidth  * 0.5 - fit.scaleXPixels * (b.minX + b.maxX) * 0.5;
             fit.originY = componentHeight * 0.5 - fit.scale * (b.minY + b.maxY) * 0.5;
             return fit;
         }

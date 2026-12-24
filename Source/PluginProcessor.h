@@ -12,6 +12,7 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override;
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
@@ -19,6 +20,15 @@ public:
     using AudioProcessor::processBlockBypassed;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    /**
+     * The in-plugin Soft Bypass doubles as the host's own Bypass, so both
+     * buttons are one state and both get the 30ms crossfade. See ADR-018.
+     */
+    juce::AudioProcessorParameter* getBypassParameter() const override
+    {
+        return apvts.getParameter (dnaorbit::params::softBypassID);
+    }
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -33,13 +43,11 @@ public:
      * goes silent. Hosts use this to decide how long to keep pulling audio
      * on an offline bounce or freeze, so under-reporting truncates the tail.
      *
-     * 0.05 was correct for the original engine (max back-delay 8ms + max
-     * Twist 20ms), but Bass Anchor made it wrong: a 4th-order
-     * Linkwitz-Riley crossover just above the 20Hz "Off" threshold rings
-     * for 68-73ms, well past 50ms. Measured worst case across 44.1/48/96/
-     * 192kHz is pinned by Tests/TailLengthTests.cpp, which fails if a future
-     * change (a longer Character delay, a lower Bass Anchor minimum) pushes
-     * the real tail past what is declared here. See ADR-013.
+     * The worst case is not the longest delay but the lowest engaged Bass
+     * Anchor crossover (just above its 20Hz "Off" threshold), which rings for
+     * about 60-67ms. Pinned by Tests/TailLengthTests.cpp, which fails if a
+     * future change pushes the real tail past what is declared here. See
+     * ADR-013.
      */
     double getTailLengthSeconds() const override { return 0.1; }
 
@@ -82,11 +90,20 @@ public:
      * Published from the audio thread once per block and polled by the
      * editor's timer, same as the engine's other UI atomics.
      */
-    enum class RateSource { freeRunning, syncedToHost, syncFallbackNoTempo };
+    enum class RateSource
+    {
+        freeRunning,          ///< the Rate knob
+        syncedToHost,         ///< host tempo x Division
+        syncFallbackNoTempo,  ///< Sync is on, but the host reports no tempo: the Rate knob
+        lockedToHost          ///< Host Lock is following the song position
+    };
     RateSource getRateSourceForUi() const noexcept
     {
         return static_cast<RateSource> (uiRateSource.load (std::memory_order_relaxed));
     }
+
+    /** The rate the orbit is really turning at, whatever decides it. */
+    float getEffectiveRateHzForUi() const noexcept { return uiEffectiveRateHz.load (std::memory_order_relaxed); }
 
     /** Host transport play state, for the Host Lock status chip (spec §3.4). */
     bool isHostPlayingForUi() const noexcept { return uiHostPlaying.load (std::memory_order_relaxed); }
@@ -105,11 +122,12 @@ private:
     // Written on the audio thread, read by the editor's timer. int rather
     // than the enum itself so the atomic is unambiguously lock-free on
     // every platform. mutable because they are published from
-    // resolveRateHz()/currentParameterSnapshot(), which are const: these
+    // currentParameterSnapshot(), which is const: these
     // are observational side effects, not part of the object's logical
-    // state, so const-ness of those queries is still the honest signature.
+    // state, so const-ness of that query is still the honest signature.
     mutable std::atomic<int>  uiRateSource { 0 };
     mutable std::atomic<bool> uiHostPlaying { false };
+    mutable std::atomic<float> uiEffectiveRateHz { dnaorbit::params::rateDefaultHz };
 
     std::atomic<float>* rateHzParam     = nullptr;
     std::atomic<float>* syncParam       = nullptr;
@@ -134,7 +152,16 @@ private:
 
     int loadedSchemaVersion = dnaorbit::params::currentStateSchemaVersion;
 
-    float resolveRateHz() const noexcept;
+    /** The parts of the host's playhead this plugin uses, with safe fallbacks. */
+    struct HostTransport
+    {
+        double bpm = 0.0;                 ///< 0 = not reported
+        double ppq = 0.0;
+        double quarterNotesPerBar = 4.0;
+        bool   hasPpq = false;
+        bool   isPlaying = false;
+    };
+    HostTransport readHostTransport() const noexcept;
     dnaorbit::dsp::HelixEngine::Parameters currentParameterSnapshot() const noexcept;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DNAOrbitAudioProcessor)

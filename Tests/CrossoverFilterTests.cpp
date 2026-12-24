@@ -12,58 +12,42 @@ namespace
 
         void runTest() override
         {
-            beginTest ("Low + High reconstructs the input with flat magnitude across a 20Hz-20kHz sweep");
+            beginTest ("Low + High reconstructs the input sample for sample - magnitude AND phase");
             {
-                constexpr double sampleRate = 48000.0;
-                LinkwitzRileyCrossover crossover;
-                crossover.prepare (sampleRate);
-                crossover.setCrossoverHz (120.0f);
-
-                const double testFreqs[] = { 20.0, 40.0, 80.0, 120.0, 200.0, 500.0,
-                                              1000.0, 2000.0, 5000.0, 10000.0, 20000.0 };
-
-                for (double freq : testFreqs)
-                {
-                    // Feed enough cycles for the IIR filters to settle, then
-                    // measure the reconstructed (low + high) RMS against the
-                    // input RMS over the same, later window.
-                    const int totalSamples = (int) (sampleRate * 0.05); // 50ms
-                    double sumInSq = 0.0, sumReconSq = 0.0;
-                    const int settleSamples = totalSamples / 2;
-
-                    for (int n = 0; n < totalSamples; ++n)
+                // Comparing RMS levels alone is not enough: the 4th-order
+                // Linkwitz-Riley this replaced passed a magnitude sweep while
+                // inverting the phase at the crossover, which cancelled
+                // against Dry (ADR-016). Compare the actual waveform.
+                juce::Random random { 77 };
+                for (double sampleRate : { 44100.0, 48000.0, 192000.0 })
+                    for (float hz : { 21.0f, 120.0f, 500.0f })
                     {
-                        const float input = (float) std::sin (juce::MathConstants<double>::twoPi * freq * (double) n / sampleRate);
-                        const auto lh = crossover.processSample (input);
-                        const float recon = lh.low + lh.high;
+                        BassSplitter splitter;
+                        splitter.prepare (sampleRate);
+                        splitter.setCrossoverHz (hz);
 
-                        if (n >= settleSamples)
+                        float worst = 0.0f;
+                        for (int n = 0; n < 20000; ++n)
                         {
-                            sumInSq += (double) input * input;
-                            sumReconSq += (double) recon * recon;
+                            const float input = random.nextFloat() * 2.0f - 1.0f;
+                            const auto lh = splitter.processSample (input);
+                            worst = juce::jmax (worst, std::abs (lh.low + lh.high - input));
                         }
+                        expectLessThan (worst, 1.0e-6f, juce::String (sampleRate) + " / " + juce::String (hz));
                     }
-
-                    const double rmsIn = std::sqrt (sumInSq / (double) (totalSamples - settleSamples));
-                    const double rmsRecon = std::sqrt (sumReconSq / (double) (totalSamples - settleSamples));
-                    const double ratioDb = 20.0 * std::log10 ((rmsRecon + 1.0e-12) / (rmsIn + 1.0e-12));
-
-                    expectWithinAbsoluteError (ratioDb, 0.0, 0.5,
-                                                "Reconstruction must be within 0.5dB of flat at " + juce::String (freq) + "Hz");
-                }
             }
 
             beginTest ("Low output is near-silent well above the crossover; High is near-silent well below it");
             {
                 constexpr double sampleRate = 48000.0;
-                LinkwitzRileyCrossover crossover;
+                BassSplitter crossover;
                 crossover.prepare (sampleRate);
                 crossover.setCrossoverHz (120.0f);
 
                 auto measure = [&] (double freq)
                 {
                     double sumLowSq = 0.0, sumHighSq = 0.0;
-                    const int totalSamples = (int) (sampleRate * 0.05);
+                    const int totalSamples = (int) (sampleRate * 0.4);
                     const int settleSamples = totalSamples / 2;
                     int measured = 0;
 
@@ -92,7 +76,7 @@ namespace
 
             beginTest ("Silence in stays finite and silent");
             {
-                LinkwitzRileyCrossover crossover;
+                BassSplitter crossover;
                 crossover.prepare (48000.0);
                 crossover.setCrossoverHz (120.0f);
 
@@ -113,7 +97,7 @@ namespace
                 {
                     for (float hz : { 20.0f, 120.0f, 500.0f, 1.0e6f /* out of range, must clamp */ })
                     {
-                        LinkwitzRileyCrossover crossover;
+                        BassSplitter crossover;
                         crossover.prepare (sr);
                         crossover.setCrossoverHz (hz);
 

@@ -11,9 +11,12 @@ namespace dnaorbit::ui
         constexpr double tubeRadiusWorld = 0.075;
         constexpr double nodeRadiusWorld = 0.130;
         constexpr double headRadiusWorld = 0.190;
+        constexpr double maxPanStretch = 1.65;
         constexpr float  centroidLockedThreshold = 1.0e-3f;
         constexpr float  symmetryLockThreshold = 0.999f;
-        constexpr int    lockHoldFrameCount = 12; // ~250 ms at 45 fps
+        constexpr double lockHoldMs = 250.0;
+
+        double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
 
         /** Inset occupies a square in the bottom-right corner. */
         juce::Rectangle<float> insetBounds (juce::Rectangle<float> total)
@@ -27,85 +30,119 @@ namespace dnaorbit::ui
         : engine (engineToWatch)
     {
         setOpaque (true);
-        nodes.reserve (128);
+        nodes.reserve (2 * (size_t) HelixHistory::size);
+        pointsA.reserve ((size_t) HelixHistory::size + 1);
+        pointsB.reserve ((size_t) HelixHistory::size + 1);
 
-        for (auto& p : strandPathsA) p.preallocateSpace (400);
-        for (auto& p : strandPathsB) p.preallocateSpace (400);
-        for (auto& p : rungPaths)    p.preallocateSpace (200);
-        centreLinePath.preallocateSpace (400);
+        for (auto* buckets : { &strandPathsA, &strandPathsB, &highlightPathsA, &highlightPathsB, &rungPathsA, &rungPathsB })
+            for (auto& path : *buckets)
+                path.preallocateSpace (400);
+        centreLinePath.preallocateSpace (600);
     }
 
     HelixView3D::~HelixView3D()
     {
         stopTimer();
+        endDrag();
     }
 
-    void HelixView3D::visibilityChanged()       { updateTimerState(); }
-    void HelixView3D::parentHierarchyChanged()  { updateTimerState(); }
-
-    void HelixView3D::updateTimerState()
+    void HelixView3D::setControlledParameters (juce::RangedAudioParameter* radius, juce::RangedAudioParameter* depth,
+                                               juce::RangedAudioParameter* rate, juce::UndoManager* undoManager)
     {
-        // Hosts routinely keep editors alive off-screen; animating one nobody can
-        // see is pure waste on the shared message thread.
-        //
+        radiusParameter = radius;
+        depthParameter = depth;
+        rateParameter = rate;
+        undo = undoManager;
+        setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+    }
+
+    void HelixView3D::setBypassed (bool shouldLookBypassed)
+    {
+        bypassed = shouldLookBypassed;
+    }
+
+    // --- Frame source ------------------------------------------------------------
+
+    void HelixView3D::visibilityChanged()       { updateFrameSource(); }
+    void HelixView3D::parentHierarchyChanged()  { updateFrameSource(); }
+
+    void HelixView3D::updateFrameSource()
+    {
         // A component with no peer at all is not "hidden by the host", it is
         // detached - which is what offline/screenshot rendering looks like - so
-        // let that case animate. Once a host attaches the editor it always has a
-        // peer, so the optimisation still applies where it matters.
-        if (isShowing() || getPeer() == nullptr)
+        // let that case animate off a timer. Once a host attaches the editor it
+        // always has a peer, and then the display's own refresh drives the
+        // animation: a free-running timer beats against it, which reads as
+        // judder on a motion this slow and even.
+        if (getPeer() == nullptr)
         {
-            if (! isTimerRunning())
-                startTimerHz (targetFps);
+            vblank.reset();
+            startTimerHz (targetFps);
         }
         else
         {
             stopTimer();
+            if (vblank == nullptr)
+                vblank = std::make_unique<juce::VBlankAttachment> (this, [this]
+                {
+                    // Hosts routinely keep editors alive off-screen; animating one
+                    // nobody can see is pure waste on the shared message thread.
+                    if (isShowing())
+                        nextFrame();
+                });
         }
     }
+
+    void HelixView3D::timerCallback() { nextFrame(); }
 
     void HelixView3D::applyQualityTier (int tier)
     {
         qualityTier = juce::jlimit (0, 2, tier);
 
+        // Every tier draws the WHOLE helix; lower ones draw it with fewer
+        // points. Frame rates are divisors of the common 60 Hz refresh, since
+        // anything else drops frames unevenly.
         switch (qualityTier)
         {
-            case 0:  historyPoints = HelixHistory::size; nodesPerStrand = 20; glowBudget = 5; targetFps = 45; break;
-            case 1:  historyPoints = 100;                nodesPerStrand = 12; glowBudget = 1; targetFps = 36; break;
-            default: historyPoints = 72;                 nodesPerStrand = 8;  glowBudget = 0; targetFps = 24; break;
+            case 0:  pointStride = 1; nodeStride = 7;  drawHighlights = true;  drawGlow = true;  targetFps = 60; break;
+            case 1:  pointStride = 2; nodeStride = 10; drawHighlights = true;  drawGlow = true;  targetFps = 30; break;
+            default: pointStride = 4; nodeStride = 20; drawHighlights = false; drawGlow = false; targetFps = 20; break;
         }
 
         if (isTimerRunning())
             startTimerHz (targetFps);
     }
 
+    // --- Cached resources ----------------------------------------------------------
+
     void HelixView3D::resized()
     {
-        const auto area = getLocalBounds().toFloat();
-        if (area.isEmpty())
+        if (getLocalBounds().isEmpty())
             return;
 
-        fit = Projection3D::computeFit (area.getWidth(), area.getHeight(), 16.0);
+        fit = Projection3D::computeFit (getWidth(), getHeight(), 10.0, headRadiusWorld * 1.15, maxPanStretch);
+        rebuildBackground();
+        rebuildSprites();
+    }
 
-        // Force the lower tier on very large windows before measuring anything.
-        // Previously this only set the qualityTier NUMBER without updating the
-        // geometry counts it is supposed to gate, so the forced downgrade did
-        // nothing to actual render cost, and a later measured transition could
-        // jump 1->2 directly, skipping tier 1's settings entirely.
-        if (getWidth() * getHeight() > 500000 && qualityTier == 0)
-            applyQualityTier (1);
-
+    void HelixView3D::rebuildForScale (float newRenderScale)
+    {
+        renderScale = newRenderScale;
         rebuildBackground();
         rebuildSprites();
     }
 
     void HelixView3D::rebuildSprites()
     {
+        // Built in physical pixels and as large as the largest use (the live
+        // heads), so sprites are only ever drawn at or below their own size.
         const auto bounds = Projection3D::computeBounds();
         const double invWNear = Projection3D::focalLength / (Projection3D::cameraDistance - bounds.maxViewZ);
         const double invWFar  = Projection3D::focalLength / (Projection3D::cameraDistance - bounds.minViewZ);
+        const double pixelsPerWorld = fit.scale * (double) renderScale;
 
-        const double nearDiameter = 2.0 * nodeRadiusWorld * invWNear * fit.scale;
-        const double farDiameter  = 2.0 * nodeRadiusWorld * invWFar  * fit.scale;
+        const double nearDiameter = 2.0 * headRadiusWorld * invWNear * pixelsPerWorld;
+        const double farDiameter  = 2.0 * headRadiusWorld * invWFar  * pixelsPerWorld;
 
         if (nearDiameter < 3.0)
             return;
@@ -114,13 +151,12 @@ namespace dnaorbit::ui
         if (ladderA.isBuilt() && std::abs (nearDiameter - ladderA.builtNearestDiameter()) < nearDiameter * 0.06)
             return;
 
-        nodeDiameterNear = nearDiameter;
-
         const auto bg = DnaLookAndFeel::backgroundColour();
         ladderA.build (DnaLookAndFeel::strandAColour(), bg, nearDiameter, farDiameter);
         ladderB.build (DnaLookAndFeel::strandBColour(), bg, nearDiameter, farDiameter);
 
-        const int glowSize = juce::roundToInt (juce::jlimit (24.0, 160.0, nearDiameter * 4.0));
+        // A glow has no detail to lose, so it is not built any larger for HiDPI.
+        const int glowSize = juce::roundToInt (juce::jlimit (24.0, 200.0, 3.2 * nearDiameter / (double) renderScale));
         glowA = SphereSprite::renderGlow (DnaLookAndFeel::strandAColour(), glowSize);
         glowB = SphereSprite::renderGlow (DnaLookAndFeel::strandBColour(), glowSize);
         glowCentre = SphereSprite::renderGlow (DnaLookAndFeel::centreLockedColour(), glowSize);
@@ -129,41 +165,56 @@ namespace dnaorbit::ui
 
     void HelixView3D::rebuildBackground()
     {
-        const int w = getWidth(), h = getHeight();
+        const int w = juce::roundToInt ((float) getWidth() * renderScale);
+        const int h = juce::roundToInt ((float) getHeight() * renderScale);
         if (w <= 0 || h <= 0)
             return;
 
-        juce::Image image { juce::Image::ARGB, w, h, true, juce::SoftwareImageType() };
+        juce::Image image { juce::Image::RGB, w, h, true, juce::SoftwareImageType() };
         {
             juce::Graphics g { image };
-            const auto area = juce::Rectangle<float> (0.0f, 0.0f, (float) w, (float) h);
+            g.addTransform (juce::AffineTransform::scale ((float) w / (float) getWidth(),
+                                                          (float) h / (float) getHeight()));
+            const auto area = getLocalBounds().toFloat();
             const auto bg = DnaLookAndFeel::backgroundColour();
 
-            g.setGradientFill (juce::ColourGradient (bg.brighter (0.10f), area.getCentreX(), area.getCentreY(),
-                                                      bg.darker (0.45f), area.getX(), area.getBottom(), true));
+            g.setGradientFill (juce::ColourGradient (bg.interpolatedWith (juce::Colour (0xff1a2850), 0.55f),
+                                                      area.getCentreX(), area.getCentreY(),
+                                                      bg.darker (0.35f), area.getX(), area.getBottom(), true));
             g.fillRect (area);
 
             // The dead-straight ideal centre axis. Drawing the live midpoint over
             // this reference is what makes "exactly zero" visible: when locked, the
             // live line sits precisely on top of it.
             const float axisX = (float) fit.toScreenX (0.0);
-            const auto topAxis = Projection3D::project (0.0, 1.0, 0.0);
-            const auto bottomAxis = Projection3D::project (0.0, -1.0, 0.0);
-            g.setColour (DnaLookAndFeel::panelColour().brighter (0.55f).withAlpha (0.5f));
-            g.drawLine (axisX, (float) fit.toScreenY (topAxis.y),
-                        axisX, (float) fit.toScreenY (bottomAxis.y), 1.0f);
+            g.setColour (DnaLookAndFeel::textColour().withAlpha (0.18f));
+            g.drawLine (axisX, (float) fit.toScreenY (Projection3D::project (0.0, 1.0, 0.0).y),
+                        axisX, (float) fit.toScreenY (Projection3D::project (0.0, -1.0, 0.0).y), 1.0f);
 
-            // Inset frame.
             const auto inset = insetBounds (area);
-            g.setColour (DnaLookAndFeel::panelColour().brighter (0.25f).withAlpha (0.7f));
-            g.drawRoundedRectangle (inset, 4.0f, 1.0f);
+            g.setColour (DnaLookAndFeel::panelColour().withAlpha (0.55f));
+            g.fillRoundedRectangle (inset, 6.0f);
+            g.setColour (DnaLookAndFeel::outlineColour());
+            g.drawRoundedRectangle (inset, 6.0f, 1.0f);
         }
 
         background = juce::NativeImageType().convert (image);
     }
 
-    void HelixView3D::timerCallback()
+    // --- Per-frame state -------------------------------------------------------------
+
+    void HelixView3D::nextFrame()
     {
+        const double now = nowMs();
+        const double sinceLast = now - lastFrameMs;
+
+        // On faster displays, skip refreshes down to the target rate (the slack
+        // keeps ordinary timing jitter from skipping one too many).
+        if (sinceLast < 1000.0 / (double) targetFps - 3.0)
+            return;
+        lastFrameMs = now;
+        const double dt = juce::jlimit (0.001, 0.25, sinceLast * 0.001);
+
         const auto state = engine.getVisualState();
 
         // A host feeding NaN audio would otherwise put NaN into a Path, which the
@@ -178,6 +229,11 @@ namespace dnaorbit::ui
         live.phi = (double) safe (state.phi, (float) orbitmath::pi);
         live.radius01 = (double) juce::jlimit (0.0f, 1.0f, safe (state.radius01, 0.8f));
 
+        // Float rounding of a locked phi would otherwise show up as a faint
+        // tremble in the readouts.
+        if (std::abs (live.phi - orbitmath::pi) < 1.0e-6)
+            live.phi = orbitmath::pi;
+
         if (! history.isPrimed())
             history.reset (live);
         else
@@ -191,9 +247,7 @@ namespace dnaorbit::ui
         panA = (float) posA.x;
         panB = (float) posB.x;
         centroidX = (float) centroid.x;
-        symmetryPercent = juce::jlimit (0.0f, 100.0f, safe (state.symmetry01, 1.0f) * 100.0f);
         correlation = juce::jlimit (-1.0f, 1.0f, safe (state.correlation, 1.0f));
-        nullCoreOn = state.nullCoreOn;
 
         const double phaseError = orbitmath::shortestAngleDelta (orbitmath::pi, orbitmath::wrapTwoPi (live.phi));
         phaseErrorDegrees = (float) (phaseError * 180.0 / orbitmath::pi);
@@ -202,69 +256,152 @@ namespace dnaorbit::ui
         // centroidDistance is proportional to |cos(phi/2)|, which passes through zero
         // every time phi sweeps through pi while drifting. Testing the distance alone
         // makes the label flash "LOCKED" mid-drift.
-        const bool instantaneousLock = safe (state.symmetry01, 1.0f) >= symmetryLockThreshold
-                                     && safe (state.centroidDistance, 0.0f) < centroidLockedThreshold;
-
-        if (instantaneousLock)
+        if (safe (state.symmetry01, 1.0f) >= symmetryLockThreshold
+            && safe (state.centroidDistance, 0.0f) < centroidLockedThreshold)
         {
             axisLocked = true;
-            lockHoldFrames = lockHoldFrameCount;
+            lockHoldUntilMs = now + lockHoldMs;
         }
-        else if (lockHoldFrames > 0)
-        {
-            --lockHoldFrames;
-        }
-        else
+        else if (now > lockHoldUntilMs)
         {
             axisLocked = false;
         }
 
         // UI-side one-pole on the level, so the audio thread only publishes raw RMS.
         const float rms = juce::jlimit (0.0f, 4.0f, safe (state.outputRms, 0.0f));
-        smoothedRms += (rms - smoothedRms) * 0.18f;
+        smoothedRms += (rms - smoothedRms) * (float) (1.0 - std::exp (-dt / 0.11));
 
         // Centroid wander trail for the inset.
-        const auto insetArea = insetBounds (getLocalBounds().toFloat());
-        const float insetRadius = insetArea.getWidth() * 0.5f - 6.0f;
-        insetCentroidTrail[(size_t) insetTrailWrite] = {
-            insetArea.getCentreX() + (float) (centroid.x * Projection3D::scaleX / 1.45) * insetRadius,
-            insetArea.getCentreY() - (float) centroid.z * insetRadius
-        };
-        insetTrailWrite = (insetTrailWrite + 1) % (int) std::size (insetCentroidTrail);
+        insetCentroidTrail[(size_t) insetTrailWrite] = { (float) centroid.x, (float) centroid.z };
+        insetTrailWrite = (insetTrailWrite + 1) % (int) insetCentroidTrail.size();
+        insetTrailCount = juce::jmin (insetTrailCount + 1, (int) insetCentroidTrail.size());
 
         repaint();
     }
 
-    void HelixView3D::buildFrameGeometry()
+    void HelixView3D::addRibbon (std::vector<RibbonPoint>& points, Buckets& body, Buckets& highlight) const
     {
-        for (auto& p : strandPathsA) p.clear();
-        for (auto& p : strandPathsB) p.clear();
-        for (auto& p : rungPaths)    p.clear();
-        centreLinePath.clear();
-        nodes.clear();
+        const int count = (int) points.size();
+        if (count < 2)
+            return;
 
-        const int count = historyPoints;
-        const int stride = juce::jmax (1, count / juce::jmax (1, nodesPerStrand));
-
-        struct Point { juce::Point<float> screen; double viewZ; double halfWidth; bool valid; };
-        std::array<Point, (size_t) HelixHistory::size> pointsA {}, pointsB {};
-
+        // One normal per POINT, from the direction through its neighbours, so
+        // consecutive quads share their joint edge exactly.
+        juce::Point<float> previous { 0.0f, 1.0f };
         for (int i = 0; i < count; ++i)
         {
-            const auto& sample = history.at (i);
-            const double age = history.ageOf (i);
-            const double worldY = 1.0 - 2.0 * age;
+            const auto direction = points[(size_t) juce::jmin (i + 1, count - 1)].screen
+                                 - points[(size_t) juce::jmax (i - 1, 0)].screen;
+            const float length = direction.getDistanceFromOrigin();
+            if (length > 1.0e-3f)
+                previous = { direction.y / length, -direction.x / length };
+            points[(size_t) i].normal = previous;
+        }
 
-            const auto pa = orbitmath::computePosition (sample.phaseA, sample.radius01);
-            const auto pb = orbitmath::computePosition (sample.phaseA + sample.phi, sample.radius01);
+        const auto bucketOf = [&] (int i)
+        {
+            const double depth = 0.5 * (points[(size_t) i].depth01 + points[(size_t) i + 1].depth01);
+            return juce::jlimit (0, numBuckets - 1, juce::roundToInt (depth * (numBuckets - 1)));
+        };
+
+        // A run of quads at the same depth becomes ONE outline: as separate
+        // shapes, anti-aliasing leaves a hairline of background at every joint.
+        const auto addStrip = [&] (juce::Path& path, int first, int last, float from, float to)
+        {
+            const auto edge = [&] (int i, float side)
+            {
+                const auto& p = points[(size_t) i];
+                return p.screen + p.normal * (p.halfWidth * side);
+            };
+
+            path.startNewSubPath (edge (first, from));
+            for (int i = first + 1; i <= last; ++i)
+                path.lineTo (edge (i, from));
+            for (int i = last; i >= first; --i)
+                path.lineTo (edge (i, to));
+            path.closeSubPath();
+        };
+
+        for (int first = 0; first + 1 < count;)
+        {
+            const int bucket = bucketOf (first);
+            int last = first + 1;
+            while (last + 1 < count && bucketOf (last) == bucket)
+                ++last;
+
+            // Overlap the neighbouring runs by one quad, for the same reason.
+            const int from = juce::jmax (0, first - 1), to = juce::jmin (count - 1, last + 1);
+            addStrip (body[(size_t) bucket], from, to, 1.0f, -1.0f);
+            if (drawHighlights)
+                addStrip (highlight[(size_t) bucket], from, to, 0.55f, 0.05f);
+
+            first = last;
+        }
+    }
+
+    void HelixView3D::buildFrameGeometry()
+    {
+        for (auto* buckets : { &strandPathsA, &strandPathsB, &highlightPathsA, &highlightPathsB, &rungPathsA, &rungPathsB })
+            for (auto& path : *buckets)
+                path.clear();
+        centreLinePath.clear();
+        nodes.clear();
+        pointsA.clear();
+        pointsB.clear();
+
+        const auto addRung = [this] (const RibbonPoint& a, const RibbonPoint& b)
+        {
+            const auto direction = b.screen - a.screen;
+            const float length = direction.getDistanceFromOrigin();
+            if (length < 1.0f)
+                return;
+
+            // A base pair: each half belongs to, and is shaded with, its strand.
+            const float thickness = juce::jmax (1.0f, 0.24f * 0.5f * (a.halfWidth + b.halfWidth));
+            const juce::Point<float> normal { direction.y / length * thickness, -direction.x / length * thickness };
+            const auto middle = a.screen + direction * 0.5f;
+            const double middleDepth = 0.5 * (a.depth01 + b.depth01);
+
+            const auto addHalf = [&] (Buckets& target, const RibbonPoint& end)
+            {
+                // Starts at the bead's surface rather than at its centre.
+                const float beadRadius = end.halfWidth * (float) (nodeRadiusWorld / tubeRadiusWorld);
+                const auto start = end.screen + (middle - end.screen) * juce::jmin (0.9f, 1.7f * beadRadius / length);
+                const int bucket = juce::jlimit (0, numBuckets - 1,
+                                                 juce::roundToInt (0.5 * (end.depth01 + middleDepth) * (numBuckets - 1)));
+                auto& path = target[(size_t) bucket];
+                path.startNewSubPath (start + normal);
+                path.lineTo (middle + normal);
+                path.lineTo (middle - normal);
+                path.lineTo (start - normal);
+                path.closeSubPath();
+            };
+
+            addHalf (rungPathsA, a);
+            addHalf (rungPathsB, b);
+        };
+
+        const auto addPoint = [&] (double phaseA, double phi, double radius01, double age, bool isNode)
+        {
+            const double worldY = 1.0 - 2.0 * age;
+            // The oldest end tapers away instead of being cut off.
+            const double taper = juce::jlimit (0.0, 1.0, (1.0 - age) / 0.12);
+            const auto pa = orbitmath::computePosition (phaseA, radius01);
+            const auto pb = orbitmath::computePosition (phaseA + phi, radius01);
+
+            const auto toPoint = [&] (const Projection3D::Projected& proj)
+            {
+                RibbonPoint point;
+                point.screen = { (float) fit.toScreenX (proj.x), (float) fit.toScreenY (proj.y) };
+                point.depth01 = Projection3D::depth01 (proj.viewZ);
+                point.halfWidth = (float) (tubeRadiusWorld * proj.invW * fit.scale * taper);
+                return point;
+            };
 
             const auto projA = Projection3D::project (pa.x, worldY, pa.z);
             const auto projB = Projection3D::project (pb.x, worldY, pb.z);
-
-            pointsA[(size_t) i] = { { (float) fit.toScreenX (projA.x), (float) fit.toScreenY (projA.y) },
-                                    projA.viewZ, tubeRadiusWorld * projA.invW * fit.scale, true };
-            pointsB[(size_t) i] = { { (float) fit.toScreenX (projB.x), (float) fit.toScreenY (projB.y) },
-                                    projB.viewZ, tubeRadiusWorld * projB.invW * fit.scale, true };
+            pointsA.push_back (toPoint (projA));
+            pointsB.push_back (toPoint (projB));
 
             // Centre line: the midpoint, computed with the very same OrbitMath
             // functions the audio path uses. With phi == pi this is exactly zero.
@@ -272,90 +409,51 @@ namespace dnaorbit::ui
             const auto projMid = Projection3D::project (centroid.x, worldY, centroid.z);
             const juce::Point<float> mid { (float) fit.toScreenX (projMid.x), (float) fit.toScreenY (projMid.y) };
 
-            if (i == 0)
+            if (pointsA.size() == 1) // isEmpty() stays true until the first lineTo()
                 centreLinePath.startNewSubPath (mid);
             else
                 centreLinePath.lineTo (mid);
 
-            if (i % stride == 0)
+            if (isNode)
             {
-                nodes.push_back ({ pointsA[(size_t) i].screen, Projection3D::depth01 (projA.viewZ),
-                                   projA.invW, false });
-                nodes.push_back ({ pointsB[(size_t) i].screen, Projection3D::depth01 (projB.viewZ),
-                                   projB.invW, true });
-            }
-        }
-
-        // Ribbon quads. Consecutive quads share their joint edge exactly, so seams
-        // cannot appear and it is safe to bucket them by depth-shade.
-        const auto addRibbon = [&] (const std::array<Point, (size_t) HelixHistory::size>& pts,
-                                    std::array<juce::Path, (size_t) numBuckets>& target)
-        {
-            for (int i = 0; i + 1 < count; ++i)
-            {
-                const auto& p0 = pts[(size_t) i];
-                const auto& p1 = pts[(size_t) i + 1];
-
-                auto tangent = p1.screen - p0.screen;
-                const float length = tangent.getDistanceFromOrigin();
-                if (length < 1.0e-4f)
-                    continue;
-
-                tangent /= length;
-                const juce::Point<float> normal { tangent.y, -tangent.x };
-
-                const auto w0 = normal * (float) p0.halfWidth;
-                const auto w1 = normal * (float) p1.halfWidth;
-
-                const double meanZ = 0.5 * (p0.viewZ + p1.viewZ);
-                const int bucket = juce::jlimit (0, numBuckets - 1,
-                                                 juce::roundToInt (Projection3D::depth01 (meanZ) * (numBuckets - 1)));
-
-                auto& path = target[(size_t) bucket];
-                path.startNewSubPath (p0.screen + w0);
-                path.lineTo (p1.screen + w1);
-                path.lineTo (p1.screen - w1);
-                path.lineTo (p0.screen - w0);
-                path.closeSubPath();
+                nodes.push_back ({ pointsA.back().screen, pointsA.back().depth01, projA.invW * taper, false });
+                nodes.push_back ({ pointsB.back().screen, pointsB.back().depth01, projB.invW * taper, true });
+                addRung (pointsA.back(), pointsB.back());
             }
         };
 
-        addRibbon (pointsA, strandPathsA);
-        addRibbon (pointsB, strandPathsB);
+        // The live position first, so the strands always reach their heads.
+        const auto& live = history.liveState();
+        addPoint (live.phaseA, live.phi, live.radius01, 0.0, false);
 
-        // Base-pair rungs.
-        const int rungStride = juce::jmax (1, count / juce::jmax (1, nodesPerStrand));
-        for (int i = 0; i < count; i += rungStride)
+        for (int i = 0; i < HelixHistory::size; ++i)
         {
-            const auto& a = pointsA[(size_t) i];
-            const auto& b = pointsB[(size_t) i];
-
-            auto tangent = b.screen - a.screen;
-            const float length = tangent.getDistanceFromOrigin();
-            if (length < 1.0e-4f)
+            // Picked by sequence, not by age, so that what is drawn travels
+            // with the helix; the oldest sample is always included.
+            const int sequence = history.sequenceOf (i);
+            if (sequence % pointStride != 0 && i != HelixHistory::size - 1)
                 continue;
-            tangent /= length;
-            const juce::Point<float> normal { tangent.y * 2.2f, -tangent.x * 2.2f };
 
-            const double meanZ = 0.5 * (a.viewZ + b.viewZ);
-            const int bucket = juce::jlimit (0, numBuckets - 1,
-                                             juce::roundToInt (Projection3D::depth01 (meanZ) * (numBuckets - 1)));
-
-            auto& path = rungPaths[(size_t) bucket];
-            path.startNewSubPath (a.screen + normal);
-            path.lineTo (b.screen + normal);
-            path.lineTo (b.screen - normal);
-            path.lineTo (a.screen - normal);
-            path.closeSubPath();
+            const auto& sample = history.at (i);
+            addPoint (sample.phaseA, sample.phi, sample.radius01, history.ageOf (i), sequence % nodeStride == 0);
         }
+
+        addRibbon (pointsA, strandPathsA, highlightPathsA);
+        addRibbon (pointsB, strandPathsB, highlightPathsB);
     }
+
+    // --- Painting ----------------------------------------------------------------------
 
     void HelixView3D::paint (juce::Graphics& g)
     {
         const auto startTicks = juce::Time::getHighResolutionTicks();
 
+        const float physicalScale = juce::jlimit (1.0f, 3.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        if (std::abs (physicalScale - renderScale) > 0.01f)
+            rebuildForScale (physicalScale);
+
         if (background.isValid())
-            g.drawImageAt (background, 0, 0);
+            g.drawImage (background, getLocalBounds().toFloat());
         else
             g.fillAll (DnaLookAndFeel::backgroundColour());
 
@@ -369,190 +467,295 @@ namespace dnaorbit::ui
         const auto bg = DnaLookAndFeel::backgroundColour();
         const auto colourA = DnaLookAndFeel::strandAColour();
         const auto colourB = DnaLookAndFeel::strandBColour();
-        const auto rungColour = juce::Colours::white.withAlpha (0.55f);
 
         // Fog per bucket: interpolate toward the background. Fog only, not alpha -
         // over a near-black background they look the same, and keeping the fills
-        // opaque avoids compounding alpha at the ribbon joints.
+        // opaque avoids compounding alpha where ribbon runs overlap.
         const auto fogged = [&bg] (juce::Colour c, int bucket)
         {
             const float t = (float) bucket / (float) (numBuckets - 1);
             return bg.interpolatedWith (c, 0.28f + 0.72f * std::pow (t, 0.85f));
         };
 
-        // Ribbon/rung fills are already far-to-near via the bucket loop below;
-        // sprites additionally need sorting within that so nodes emit in
-        // depth order as each bucket is reached. `nodes` is fully rebuilt by
-        // buildFrameGeometry() every frame before this runs, so nothing
-        // depends on its original insertion order - sorting it in place
-        // avoids a same-size heap-allocating copy on every single paint().
+        const auto fill = [&] (Buckets& paths, int bucket, juce::Colour colour)
+        {
+            auto& path = paths[(size_t) bucket];
+            if (! path.isEmpty())
+            {
+                g.setColour (fogged (colour, bucket));
+                g.fillPath (path);
+            }
+        };
+
+        const auto drawSphere = [&] (const SpriteLadder& ladder, juce::Point<float> centre, double depth01, double diameter)
+        {
+            if (! ladder.isBuilt())
+                return;
+            const auto& sprite = ladder.forDepth (depth01);
+            const float spriteSize = (float) sprite.getWidth();
+            if (spriteSize <= 0.0f)
+                return;
+            const float s = (float) diameter / spriteSize;
+            g.setOpacity (1.0f);
+            g.drawImageTransformed (sprite, juce::AffineTransform::scale (s)
+                                                .translated (centre.x - (float) diameter * 0.5f,
+                                                             centre.y - (float) diameter * 0.5f));
+        };
+
+        // Fills go far-to-near via the bucket loop; spheres are sorted so they
+        // emit in depth order as each bucket is reached.
         std::size_t nodeIndex = 0;
         std::sort (nodes.begin(), nodes.end(),
                    [] (const NodeDraw& x, const NodeDraw& y) { return x.depth01 < y.depth01; });
 
+        const auto rungA = colourA.interpolatedWith (juce::Colours::white, 0.45f).withMultipliedBrightness (0.62f);
+        const auto rungB = colourB.interpolatedWith (juce::Colours::white, 0.45f).withMultipliedBrightness (0.62f);
+        const auto highlightA = colourA.interpolatedWith (juce::Colours::white, 0.38f);
+        const auto highlightB = colourB.interpolatedWith (juce::Colours::white, 0.38f);
+
         for (int bucket = 0; bucket < numBuckets; ++bucket)
         {
-            const float bucketDepth = (float) bucket / (float) (numBuckets - 1);
+            const double bucketDepth = (double) bucket / (double) (numBuckets - 1);
 
-            if (! rungPaths[(size_t) bucket].isEmpty())
-            {
-                g.setColour (fogged (rungColour, bucket));
-                g.fillPath (rungPaths[(size_t) bucket]);
-            }
+            fill (rungPathsA, bucket, rungA);
+            fill (rungPathsB, bucket, rungB);
+            fill (strandPathsA, bucket, colourA.withMultipliedBrightness (0.88f));
+            fill (highlightPathsA, bucket, highlightA);
+            fill (strandPathsB, bucket, colourB.withMultipliedBrightness (0.88f));
+            fill (highlightPathsB, bucket, highlightB);
 
-            if (! strandPathsA[(size_t) bucket].isEmpty())
-            {
-                g.setColour (fogged (colourA, bucket));
-                g.fillPath (strandPathsA[(size_t) bucket]);
-            }
-
-            if (! strandPathsB[(size_t) bucket].isEmpty())
-            {
-                g.setColour (fogged (colourB, bucket));
-                g.fillPath (strandPathsB[(size_t) bucket]);
-            }
-
-            // Emit any spheres that belong at this depth.
+            // A bead's surface is nearer than its centre, so it goes on top of
+            // the ribbon passing through it.
+            constexpr double beadDepth = 0.11;
             while (nodeIndex < nodes.size()
-                   && nodes[nodeIndex].depth01 <= (double) bucketDepth + 1.0e-9)
+                   && (nodes[nodeIndex].depth01 + beadDepth <= bucketDepth || bucket == numBuckets - 1))
             {
-                const auto& node = nodes[nodeIndex];
-                const auto& ladder = node.strandB ? ladderB : ladderA;
-
-                if (ladder.isBuilt())
-                {
-                    const auto& sprite = ladder.forDepth (node.depth01);
-                    const double wanted = 2.0 * nodeRadiusWorld * node.scale * fit.scale;
-                    const double spriteSize = (double) sprite.getWidth();
-
-                    if (spriteSize > 0.0)
-                    {
-                        // Always <= 1 in practice, so we only ever downsample.
-                        const float s = (float) juce::jmin (1.0, wanted / spriteSize);
-                        g.setOpacity (1.0f);
-                        g.drawImageTransformed (sprite,
-                            juce::AffineTransform::scale (s)
-                                .translated (node.position.x - (float) spriteSize * s * 0.5f,
-                                             node.position.y - (float) spriteSize * s * 0.5f));
-                    }
-                }
-
-                ++nodeIndex;
+                const auto& node = nodes[nodeIndex++];
+                drawSphere (node.strandB ? ladderB : ladderA, node.position, node.depth01,
+                            2.0 * nodeRadiusWorld * node.scale * fit.scale);
             }
         }
 
         // --- Centre line: the physics made visible --------------------------------
-        const bool locked = axisLocked;
-        const auto centreColour = locked ? DnaLookAndFeel::centreLockedColour()
-                                         : DnaLookAndFeel::centreDriftColour();
+        const auto centreColour = axisLocked ? DnaLookAndFeel::centreLockedColour()
+                                             : DnaLookAndFeel::centreDriftColour();
 
-        g.setColour (centreColour.withAlpha (0.22f));
+        g.setColour (centreColour.withAlpha (0.20f));
         g.strokePath (centreLinePath, juce::PathStrokeType (5.0f, juce::PathStrokeType::curved,
                                                             juce::PathStrokeType::rounded));
-        g.setColour (centreColour.withAlpha (locked ? 0.95f : 0.85f));
+        g.setColour (centreColour.withAlpha (axisLocked ? 0.95f : 0.85f));
         g.strokePath (centreLinePath, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved,
                                                             juce::PathStrokeType::rounded));
 
         // --- Live heads, with an audio-reactive glow -------------------------------
-        if (glowBudget > 0 && history.isPrimed())
+        const auto& live = history.liveState();
+        const auto pa = orbitmath::computePosition (live.phaseA, live.radius01);
+        const auto pb = orbitmath::computePosition (live.phaseA + live.phi, live.radius01);
+        const auto projA = Projection3D::project (pa.x, 1.0, pa.z);
+        const auto projB = Projection3D::project (pb.x, 1.0, pb.z);
+        const float glowOpacity = juce::jlimit (0.12f, 0.85f, 0.18f + 2.0f * smoothedRms);
+
+        const auto drawGlowAt = [&] (const juce::Image& glow, juce::Point<float> centre, float opacity, float scale)
         {
-            const auto& live = history.liveState();
-            const auto pa = orbitmath::computePosition (live.phaseA, live.radius01);
-            const auto pb = orbitmath::computePosition (live.phaseA + live.phi, live.radius01);
-            const auto projA = Projection3D::project (pa.x, 1.0, pa.z);
-            const auto projB = Projection3D::project (pb.x, 1.0, pb.z);
+            if (! drawGlow || ! glow.isValid())
+                return;
+            const float size = (float) glow.getWidth() * scale;
+            g.setOpacity (opacity);
+            g.drawImageTransformed (glow, juce::AffineTransform::scale (scale)
+                                              .translated (centre.x - size * 0.5f, centre.y - size * 0.5f));
+            g.setOpacity (1.0f);
+        };
 
-            const float glowOpacity = juce::jlimit (0.15f, 0.85f, 0.30f + 1.6f * smoothedRms);
+        const auto drawHead = [&] (const juce::Image& glow, const SpriteLadder& ladder, const Projection3D::Projected& proj)
+        {
+            const juce::Point<float> centre { (float) fit.toScreenX (proj.x), (float) fit.toScreenY (proj.y) };
+            drawGlowAt (glow, centre, glowOpacity, 1.0f);
+            drawSphere (ladder, centre, Projection3D::depth01 (proj.viewZ),
+                        2.0 * headRadiusWorld * proj.invW * fit.scale);
+        };
 
-            const auto drawGlowAndHead = [&] (const juce::Image& glow, const SpriteLadder& ladder,
-                                              const Projection3D::Projected& proj)
-            {
-                const juce::Point<float> centre { (float) fit.toScreenX (proj.x),
-                                                  (float) fit.toScreenY (proj.y) };
-
-                if (glow.isValid())
-                {
-                    const float size = (float) glow.getWidth();
-                    g.setOpacity (glowOpacity);
-                    g.drawImageTransformed (glow, juce::AffineTransform::translation (
-                        centre.x - size * 0.5f, centre.y - size * 0.5f));
-                    g.setOpacity (1.0f);
-                }
-
-                if (ladder.isBuilt())
-                {
-                    const auto& sprite = ladder.forDepth (Projection3D::depth01 (proj.viewZ));
-                    const double wanted = 2.0 * headRadiusWorld * proj.invW * fit.scale;
-                    const double spriteSize = (double) sprite.getWidth();
-                    if (spriteSize > 0.0)
-                    {
-                        const float s = (float) (wanted / spriteSize);
-                        g.drawImageTransformed (sprite,
-                            juce::AffineTransform::scale (s)
-                                .translated (centre.x - (float) spriteSize * s * 0.5f,
-                                             centre.y - (float) spriteSize * s * 0.5f));
-                    }
-                }
-            };
-
-            drawGlowAndHead (glowA, ladderA, projA);
-            drawGlowAndHead (glowB, ladderB, projB);
-
-            // Core halo on the axis.
-            const auto& coreGlow = locked ? glowCentre : glowDrift;
-            if (coreGlow.isValid())
-            {
-                const auto projMid = Projection3D::project (0.0, 1.0, 0.0);
-                const float size = (float) coreGlow.getWidth() * 0.7f;
-                g.setOpacity (glowOpacity * 0.5f);
-                g.drawImageTransformed (coreGlow, juce::AffineTransform::scale (0.7f).translated (
-                    (float) fit.toScreenX (projMid.x) - size * 0.5f,
-                    (float) fit.toScreenY (projMid.y) - size * 0.5f));
-                g.setOpacity (1.0f);
-            }
+        // The nearer head goes on top.
+        if (projA.viewZ <= projB.viewZ)
+        {
+            drawHead (glowA, ladderA, projA);
+            drawHead (glowB, ladderB, projB);
+        }
+        else
+        {
+            drawHead (glowB, ladderB, projB);
+            drawHead (glowA, ladderA, projA);
         }
 
+        const auto axisTop = Projection3D::project (0.0, 1.0, 0.0);
+        drawGlowAt (axisLocked ? glowCentre : glowDrift,
+                    { (float) fit.toScreenX (axisTop.x), (float) fit.toScreenY (axisTop.y) }, glowOpacity * 0.4f, 0.6f);
+
         drawInset (g);
+
+        if (bypassed)
+        {
+            g.setColour (bg.withAlpha (0.62f));
+            g.fillAll();
+            g.setColour (DnaLookAndFeel::textColour());
+            g.setFont (DnaLookAndFeel::uiFont (18.0f, true));
+            g.drawText (jp ("バイパス中 — 原音をそのまま出力しています"), getLocalBounds(), juce::Justification::centred);
+        }
+
+        drawDragFeedback (g);
 
         // --- Adaptive quality, driven by measurement rather than guesswork ---------
         const double elapsedMs = (double) (juce::Time::getHighResolutionTicks() - startTicks)
                                * 1000.0 / (double) juce::Time::getHighResolutionTicksPerSecond();
         paintTimeEmaMs += (elapsedMs - paintTimeEmaMs) * 0.1;
 
-        const double frameIntervalMs = 1000.0 / (double) juce::jmax (1, targetFps);
-
-        if (paintTimeEmaMs > frameIntervalMs * 0.55)
+        // The message thread is shared with the host and every other plugin, so
+        // the budget is a fraction of the frame at full rate.
+        constexpr double budgetMs[] = { 7.0, 12.0 };
+        if (qualityTier < 2 && paintTimeEmaMs > budgetMs[qualityTier])
         {
-            if (++framesOverBudget > 20 && qualityTier < 2)
+            framesUnderBudget = 0;
+            if (++framesOverBudget > 20)
             {
                 framesOverBudget = 0;
-                framesUnderBudget = 0;
                 applyQualityTier (qualityTier + 1);
             }
         }
         else
         {
             framesOverBudget = 0;
-            if (paintTimeEmaMs < frameIntervalMs * 0.25 && ++framesUnderBudget > 120 && qualityTier > 0)
+            if (qualityTier > 0 && paintTimeEmaMs < budgetMs[qualityTier - 1] * 0.4)
+            {
+                if (++framesUnderBudget > 120)
+                {
+                    framesUnderBudget = 0;
+                    applyQualityTier (qualityTier - 1);
+                }
+            }
+            else
             {
                 framesUnderBudget = 0;
-                applyQualityTier (qualityTier - 1);
             }
         }
+    }
+
+    void HelixView3D::drawDragFeedback (juce::Graphics& g) const
+    {
+        if (radiusParameter == nullptr || ! (dragging || hovering))
+            return;
+
+        const auto valueText = [] (const juce::RangedAudioParameter& p) { return p.getCurrentValueAsText() + p.getLabel(); };
+        const auto text = dragging
+            ? jp ("広がり ") + valueText (*radiusParameter) + jp ("   立体感 ") + valueText (*depthParameter)
+            : jp ("ドラッグ: 左右で広がり・上下で立体感") + (rateIsInert ? juce::String() : jp ("   ホイール: 速さ"));
+
+        const auto font = DnaLookAndFeel::uiFont (12.0f, dragging);
+        const float width = juce::GlyphArrangement::getStringWidth (font, text) + 20.0f;
+        const auto box = juce::Rectangle<float> (10.0f, (float) getHeight() - 32.0f, width, 22.0f);
+
+        g.setColour (DnaLookAndFeel::panelColour().withAlpha (0.85f));
+        g.fillRoundedRectangle (box, 5.0f);
+        g.setColour (DnaLookAndFeel::textColour().withAlpha (dragging ? 1.0f : 0.8f));
+        g.setFont (font);
+        g.drawText (text, box, juce::Justification::centred);
+    }
+
+    // --- Direct manipulation ----------------------------------------------------------------
+
+    void HelixView3D::mouseEnter (const juce::MouseEvent&) { hovering = true; }
+    void HelixView3D::mouseExit (const juce::MouseEvent&)  { hovering = false; }
+
+    void HelixView3D::mouseDown (const juce::MouseEvent& event)
+    {
+        lastDragPosition = event.position;
+    }
+
+    void HelixView3D::mouseDrag (const juce::MouseEvent& event)
+    {
+        if (radiusParameter == nullptr || depthParameter == nullptr || ! event.mods.isLeftButtonDown())
+            return;
+
+        if (! dragging)
+        {
+            // Only now: a plain click must not touch the host's automation.
+            if (undo != nullptr)
+                undo->beginNewTransaction();
+
+            dragging = true;
+            dragRadius = radiusParameter->getValue();
+            dragDepth = depthParameter->getValue();
+            radiusParameter->beginChangeGesture();
+            depthParameter->beginChangeGesture();
+        }
+
+        const auto delta = event.position - lastDragPosition;
+        lastDragPosition = event.position;
+        const float sensitivity = event.mods.isShiftDown() ? 0.2f : 1.0f;
+
+        // Accumulated unclamped steps would leave a dead zone after hitting an end.
+        dragRadius = juce::jlimit (0.0f, 1.0f, dragRadius + sensitivity * delta.x / (float) juce::jmax (1, getWidth()) * 1.6f);
+        dragDepth  = juce::jlimit (0.0f, 1.0f, dragDepth  - sensitivity * delta.y / (float) juce::jmax (1, getHeight()) * 1.6f);
+
+        const auto apply = [] (juce::RangedAudioParameter& parameter, float value)
+        {
+            if (! juce::approximatelyEqual (parameter.getValue(), value))
+                parameter.setValueNotifyingHost (value);
+        };
+        apply (*radiusParameter, dragRadius);
+        apply (*depthParameter, dragDepth);
+    }
+
+    void HelixView3D::mouseUp (const juce::MouseEvent&) { endDrag(); }
+
+    void HelixView3D::endDrag()
+    {
+        if (! dragging)
+            return;
+
+        dragging = false;
+        radiusParameter->endChangeGesture();
+        depthParameter->endChangeGesture();
+    }
+
+    void HelixView3D::mouseDoubleClick (const juce::MouseEvent&)
+    {
+        endDrag();
+        for (auto* parameter : { radiusParameter, depthParameter })
+        {
+            if (parameter == nullptr)
+                continue;
+            parameter->beginChangeGesture();
+            parameter->setValueNotifyingHost (parameter->getDefaultValue());
+            parameter->endChangeGesture();
+        }
+    }
+
+    void HelixView3D::mouseWheelMove (const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
+    {
+        if (rateParameter == nullptr || rateIsInert)
+            return;
+
+        const float direction = wheel.isReversed ? -1.0f : 1.0f;
+        const float amount = direction * wheel.deltaY * (event.mods.isShiftDown() ? 0.04f : 0.2f);
+        if (juce::approximatelyEqual (amount, 0.0f))
+            return;
+
+        rateParameter->beginChangeGesture();
+        rateParameter->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, rateParameter->getValue() + amount));
+        rateParameter->endChangeGesture();
     }
 
     void HelixView3D::drawInset (juce::Graphics& g) const
     {
         const auto area = insetBounds (getLocalBounds().toFloat());
         const auto& live = history.liveState();
-        const float radiusPx = area.getWidth() * 0.5f - 6.0f;
+        const float radiusPx = area.getWidth() * 0.5f - 17.0f; // leaves a ring for the labels
         const auto centre = area.getCentre();
 
         // The true orbit is an ellipse: OrbitMath scales only x by radius, so at
         // Radius 0% it collapses to a vertical line. Draw that honestly - it is
         // exactly what the inset exists to explain.
         const float semiX = juce::jmax (0.5f, (float) live.radius01 * radiusPx);
-        g.setColour (DnaLookAndFeel::panelColour().brighter (0.5f).withAlpha (0.8f));
+        g.setColour (DnaLookAndFeel::textColour().withAlpha (0.35f));
         g.drawEllipse (centre.x - semiX, centre.y - radiusPx, semiX * 2.0f, radiusPx * 2.0f, 1.0f);
 
         const auto toInset = [&] (double x, double z)
@@ -572,16 +775,16 @@ namespace dnaorbit::ui
         g.drawLine ({ screenA, screenB }, 1.0f);
 
         // Centroid wander trail: drift renders as a visible scribble instead of a
-        // stationary dot.
-        for (int i = 0; i < (int) std::size (insetCentroidTrail); ++i)
+        // stationary dot. Oldest first, so it fades towards its tail.
+        if (! axisLocked)
         {
-            const auto& p = insetCentroidTrail[(size_t) i];
-            if (p.isOrigin())
-                continue;
-            const float alpha = 0.06f + 0.10f * ((float) i / (float) std::size (insetCentroidTrail));
-            g.setColour ((axisLocked ? DnaLookAndFeel::centreLockedColour()
-                                     : DnaLookAndFeel::centreDriftColour()).withAlpha (alpha));
-            g.fillEllipse (juce::Rectangle<float> (2.0f, 2.0f).withCentre (p));
+            const int capacity = (int) insetCentroidTrail.size();
+            for (int i = 0; i < insetTrailCount; ++i)
+            {
+                const auto& p = insetCentroidTrail[(size_t) ((insetTrailWrite - insetTrailCount + i + capacity) % capacity)];
+                g.setColour (DnaLookAndFeel::centreDriftColour().withAlpha (0.08f + 0.40f * (float) i / (float) capacity));
+                g.fillEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre (toInset ((double) p.x, (double) p.y)));
+            }
         }
 
         g.setColour (DnaLookAndFeel::strandAColour());
@@ -592,11 +795,11 @@ namespace dnaorbit::ui
         g.setColour (axisLocked ? DnaLookAndFeel::centreLockedColour() : DnaLookAndFeel::centreDriftColour());
         g.fillEllipse (juce::Rectangle<float> (4.5f, 4.5f).withCentre (toInset (centroid.x, centroid.z)));
 
-        g.setColour (DnaLookAndFeel::textColour().withAlpha (0.45f));
-        g.setFont (DnaLookAndFeel::uiFont (9.5f));
-        g.drawText ("L", area.getX() + 2.0f, area.getCentreY() - 6.0f, 10.0f, 12.0f, juce::Justification::centredLeft);
-        g.drawText ("R", area.getRight() - 12.0f, area.getCentreY() - 6.0f, 10.0f, 12.0f, juce::Justification::centredRight);
-        g.drawText (jp("前"), area.getCentreX() - 8.0f, area.getY() + 1.0f, 16.0f, 11.0f, juce::Justification::centred);
-        g.drawText (jp("後"), area.getCentreX() - 8.0f, area.getBottom() - 12.0f, 16.0f, 11.0f, juce::Justification::centred);
+        g.setColour (DnaLookAndFeel::textColour().withAlpha (0.65f));
+        g.setFont (DnaLookAndFeel::uiFont (11.0f));
+        g.drawText ("L", area.withWidth (16.0f), juce::Justification::centred);
+        g.drawText ("R", area.withLeft (area.getRight() - 16.0f), juce::Justification::centred);
+        g.drawText (jp ("前"), area.withHeight (16.0f), juce::Justification::centred);
+        g.drawText (jp ("後"), area.withTop (area.getBottom() - 16.0f), juce::Justification::centred);
     }
 }

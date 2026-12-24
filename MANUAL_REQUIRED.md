@@ -60,9 +60,8 @@ freeze, mono/stereo track routing, multiple instances, remove/reinsert.
 One offline-bounce case is worth checking specifically (see
 `docs/commercial-upgrade/decisions/ADR-013-tail-length.md`): bounce a clip
 with **Bass Anchor set near its 20Hz minimum** and confirm the tail is not
-truncated. That setting engages the lowest 4th-order Linkwitz-Riley
-crossover, whose ringing measures ~73ms — longer than the 50ms the plugin
-used to report to hosts. `getTailLengthSeconds()` is now 0.1 and
+truncated. That setting engages the lowest crossover, whose ringing
+measures about 67ms — longer than the 50ms the plugin used to report to hosts. `getTailLengthSeconds()` is now 0.1 and
 `Tests/TailLengthTests.cpp` pins the measurement, but only a real host can
 confirm the host actually honours the declared tail.
 
@@ -144,24 +143,17 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
   reproduces the numeric measurements cited in ADR-004 on demand.
 
 - **Bass Anchor crossover character and default (120Hz)** (see
-  `docs/commercial-upgrade/decisions/ADR-005-bass-anchor.md`): the
-  Linkwitz-Riley 4th-order crossover's flat reconstruction is verified
-  numerically (a 20Hz-20kHz sweep, `Tests/CrossoverFilterTests.cpp`), but
-  whether the transition band *sounds* seamless on real kick/bass material
-  (no audible dip, smearing, or phasiness right around the crossover
-  frequency) needs real ears. 120Hz is the shipped default per the spec;
-  it has not been tuned by listening. If it needs adjusting, update
-  `Parameters.h`'s `bassAnchorDefaultHz` deliberately with a commit
-  explaining the listening result.
+  `docs/commercial-upgrade/decisions/ADR-016-phase-exact-bass-anchor.md`):
+  exact reconstruction and the absence of a notch at the default settings are
+  verified numerically, but whether the transition *sounds* seamless on real
+  kick/bass material needs real ears, and 120Hz has not been tuned by
+  listening. **Existing projects that use Bass Anchor will sound different**
+  (the notch around the crossover is gone); check a few.
 - **CPU cost of Bass Anchor + everything else, on real hardware/DAWs, with
-  multiple instances**: ADR-005 explicitly scoped OUT the broader CPU
-  optimizations from spec §11 (control-rate batching for the existing
-  trig/coherence/Mix-gain code, `sin(θ+π)=-sin(θ)` reuse, conditional
-  `fmod`) because this container cannot produce a trustworthy CPU
-  measurement and there is no evidence yet that it is needed. If a real DAW
-  session with several instances shows meaningful CPU pressure, that is the
-  signal to revisit ADR-005's optimizations one at a time, each verified
-  against `Tests/BaselineRegressionTests.cpp` before/after.
+  multiple instances**: ADR-017 moved everything expensive to a 16-sample
+  control rate, which took the benchmark from roughly 234-376 to roughly 85
+  ns/sample in this container. Only the ratio means anything; how many
+  instances a real session can carry has to be measured in one.
 
   **Spec §11.3's numeric targets cannot be evaluated here, in either
   direction.** They are: under 0.5% realtime at 48kHz/64 samples with one
@@ -191,8 +183,8 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
 
 - **Host Phase Lock behaviour in a real DAW** (see
   `docs/commercial-upgrade/decisions/ADR-007-host-phase-lock.md`): the PPQ
-  math, the 30ms proportional-controller convergence, and offline-bounce
-  determinism are all verified numerically in
+  math, the 30ms error decay, accuracy at any block size, the crossfade across
+  jumps, and offline-bounce determinism are all verified numerically in
   `Tests/HostPhaseLockTests.cpp` against a synthetic playhead, but none of
   the following have been checked against a real host transport:
   1. **Loop points.** Whether Host Lock's re-target-every-block design
@@ -215,48 +207,25 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
      default versus Host Lock's continuous tracking is a UX judgement call,
      not something the numeric tests can answer.
 
-- **Host Bypass toggle audibility** (see `docs/commercial-upgrade/decisions/ADR-001-bypass-continuity.md`):
-  Phase 1 fixed the *host's own* Bypass's internal state freezing (orbit
-  phase, filters, and smoothers now keep advancing on a scratch buffer), but
-  deliberately did NOT add an audio crossfade to it — that was a documented,
-  reasoned trade-off, not an oversight (Soft Bypass, added in Phase 5, is a
-  separate in-plugin control - see the next bullet - and does not change
-  this). If a real DAW listening session finds an audible click/
-  discontinuity when toggling the *host's* Bypass specifically, ADR-001
-  already lists a crossfade as the fallback design if this turns out to be
-  needed.
-
-- **Soft Bypass (in-plugin) real-DAW feel** (see
-  `docs/commercial-upgrade/decisions/ADR-008-soft-bypass.md`): the 30ms
-  crossfade's exact convergence and "no state freeze" property are verified
-  numerically in `Tests/SoftBypassTests.cpp`, but two things need real ears/
-  real DAW use:
-  1. Whether 30ms feels right (immediate enough for a "kill the effect now"
-     control, without being so fast it clicks on material with strong
-     transients right at the moment of engaging/disengaging).
-  2. Whether having two conceptually different Bypass controls — the host's
-     own Bypass (top of most DAW channel strips) and this plugin's own
-     バイパス toggle in the top bar — is clear to users rather than
-     confusing. If real usage shows confusion, the tooltip wording and/or
-     button placement is the first thing to revisit.
+- **Bypass in a real host** (see
+  `docs/commercial-upgrade/decisions/ADR-018-unified-bypass.md`): the host's
+  Bypass and the plugin's バイパス are now one parameter with a 30ms crossfade.
+  Checked with a minimal JUCE-based VST3 host, not with any DAW. Confirm per
+  DAW that the two buttons follow each other, that no click is audible, and
+  that 30ms feels immediate. Also confirm that a bounce with モノ確認 left on
+  comes out in stereo (it relies on the host announcing offline rendering).
 
 - **The "what is driving the orbit" status line, with a real host tempo**
   (see `docs/commercial-upgrade/decisions/ADR-014-inert-control-visibility.md`):
   the Rate knob is ignored entirely when Sync is on and the host supplies a
-  tempo, and the editor now says so (status line under the helix, plus the
-  knob dimming with its hint switched to 「テンポ同期中は無効」). The
-  *fallback* state — Sync on, host tempo unavailable — was verified visually
-  here, because this environment has no playhead and therefore always lands
-  in it (`Tools/RenderShots.cpp`'s `shot_sync_no_tempo` scenario). The
-  genuinely-synced state could not be: it needs a host actually reporting a
-  BPM. Check in a real DAW that:
-  1. With Sync on and the transport at a known tempo, the line reads
-     「テンポ同期中 — 速さは分割が決めています」 and the 速さ knob is dimmed.
+  tempo or Host Lock is following the song, and the editor says so (the line at
+  the control panel's top right, the 1周 read-out, and the dimmed knob). All of
+  these states were checked visually with a simulated transport
+  (`Tools/RenderShots.cpp`), but not with a real host. Check in a DAW that:
+  1. With Sync on and a known tempo, 1周 shows the right duration.
   2. The wording is actually clear to a user rather than merely accurate.
-  3. The line sitting directly under the helix does not visually crowd the
-     visualiser at small window sizes.
-  4. Host Lock's chip says 「曲位置にロック中」 only while the transport is
-     rolling, and 「再生待ち」 when stopped.
+  3. 「曲の位置に追従中」 appears only while the transport is rolling, and
+     「再生待ち」 when stopped.
 
 - **Mono Preview real-ear check** (see
   `docs/commercial-upgrade/decisions/ADR-009-ui-ux-batch.md`): the mono
@@ -277,9 +246,9 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
   `MessageManager::runDispatchLoopUntil()` isn't available) and
   AudioProcessorValueTreeState only mirrors parameter changes into that
   ValueTree - the thing Undo/Redo actually records - via its own internal
-  ~10Hz timer. In other words: the *mechanism* is tested, but the full path
-  from "drag a knob in a real DAW" through to "Ctrl+Z undoes it" has not
-  been exercised end-to-end.
+  ~10Hz timer. The full path (dragging knobs and the 3D view with a mouse,
+  then Ctrl+Z / Ctrl+Shift+Z) was since exercised once by hand on the built
+  VST3 in a minimal JUCE-based host under Xvfb, and worked; that is not a DAW.
 
   ADR-012 fixed a real bug found by comparing this branch's
   `CMakeLists.txt` against a parallel one: `EDITOR_WANTS_KEYBOARD_FOCUS`
@@ -301,6 +270,19 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
      chords specifically so unhandled keys can be forwarded, but whether a
      given host's JUCE wrapper interaction actually does that forwarding
      needs checking per DAW.
+
+- **The redesigned editor** (see
+  `docs/commercial-upgrade/decisions/ADR-019-editor-redesign.md`): checked by
+  screenshot and with a simulated mouse on Linux only. Still to check:
+  1. macOS and Windows: fonts (Hiragino W3/W6, Yu Gothic UI), HiDPI scaling,
+     smoothness of the 3D view, and that nothing is clipped.
+  2. The right-click menu shows the host's own entries in hosts that offer
+     them.
+  3. After clicking a control, the host's space bar still starts and stops
+     playback.
+  4. VoiceOver / Narrator read the controls sensibly.
+- **The six new presets** (ピアノに空気感, ドラムに空間を足す, 背後へ深く沈む,
+  1小節で1周, 拍で刻む, 実験:漂う中心): measured, never listened to.
 
 ## Signing, notarization, installers
 
@@ -368,7 +350,7 @@ cmake --build build-werror --target DNAOrbit DNAOrbitTests -j
 
 # clang-tidy (see .clang-tidy for the check list and HeaderFilterRegex):
 clang-tidy -p build Source/PluginProcessor.cpp Source/PluginEditor.cpp \
-    Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp
+    Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp
 ```
 
 Both are clean as of this writing (0 warnings). `Tools/local_validate.sh`

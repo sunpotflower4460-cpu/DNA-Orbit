@@ -238,7 +238,7 @@ int main()
     printHeader ("Mix sweep (other params = preset 1)");
     for (float mix : { 30.0f, 45.0f, 55.0f, 65.0f, 75.0f, 85.0f, 100.0f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = mix;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);
         printRow ("mix = " + juce::String ((int) mix) + "%", m);
@@ -248,7 +248,7 @@ int main()
     printHeader ("Depth sweep (preset 1, mix held at 65%)");
     for (float depth : { 45.0f, 55.0f, 65.0f, 80.0f, 95.0f, 100.0f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = 65.0f;
         preset.depth = depth;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);
@@ -262,7 +262,7 @@ int main()
     printHeader ("Stereo Preserve sweep (control: mono source => expect no change)");
     for (float sp : { 0.0f, 35.0f, 70.0f, 100.0f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = 65.0f;
         preset.stereoPreserve = sp;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);
@@ -273,7 +273,7 @@ int main()
     printHeader ("Twist sweep (preset 1, mix held at 65%)");
     for (float twist : { 0.0f, 4.0f, 7.0f, 12.0f, 20.0f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = 65.0f;
         preset.twist = twist;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);
@@ -289,7 +289,7 @@ int main()
     printHeader ("Rate sweep (preset 1, mix held at 65%)");
     for (float rate : { 0.08f, 0.18f, 0.30f, 0.50f, 0.80f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = 65.0f;
         preset.rateHz = rate;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);
@@ -304,7 +304,7 @@ int main()
     printHeader ("Core sweep (preset 1, mix held at 65%)");
     for (float core : { 0.0f, 10.0f, 25.0f, 50.0f })
     {
-        auto preset = dnaorbit::presets::presets[1];
+        auto preset = dnaorbit::presets::named ("パッドを回す");
         preset.mix = 65.0f;
         preset.core = core;
         const auto m = measure (toEngineParameters (preset), sampleRate, duration);

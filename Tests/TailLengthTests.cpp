@@ -126,7 +126,7 @@ namespace
             beginTest ("The lowest engaged Bass Anchor frequency is the real worst case, and is still covered");
             {
                 // The genuine worst case is not the longest delay but the
-                // lowest *engaged* crossover: a 4th-order Linkwitz-Riley at
+                // lowest *engaged* crossover: the splitter at
                 // ~21Hz rings for far longer than one at the 120Hz default,
                 // and 20Hz itself takes the bypass branch so it does not.
                 // Anything just above 20Hz does engage, so that is the

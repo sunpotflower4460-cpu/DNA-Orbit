@@ -24,6 +24,9 @@ namespace dnaorbit::ui
      *    midpoint of the two strands is exactly zero at every stored sample, so
      *    the centre line is provably straight rather than incidentally straight.
      *
+     *  - The grid counts angle TRAVELLED, whichever way the orbit turns, so a
+     *    counter-clockwise orbit draws its own (mirrored) helix.
+     *
      * Nothing here is in screen coordinates - projection happens once per frame
      * elsewhere - so resizing the window never disturbs the stored history.
      */
@@ -44,6 +47,7 @@ namespace dnaorbit::ui
 
         struct Sample
         {
+            double travel = 0.0; ///< total |angle| turned when this was recorded
             double phaseA = 0.0;
             double phi = orbitmath::pi;
             double radius01 = 0.8;
@@ -52,15 +56,18 @@ namespace dnaorbit::ui
         /** Fills the whole buffer by extrapolating backwards from the current state. */
         void reset (const Live& now) noexcept
         {
+            liveTravel = 0.0;
+            newestTravel = 0.0;
+            sequence = 0;
+
             for (int i = 0; i < size; ++i)
             {
                 // i == size-1 is the newest.
-                ring[(size_t) i] = { now.phaseA - (double) (size - 1 - i) * angleStep,
-                                     now.phi, now.radius01 };
+                const double behind = (double) (size - 1 - i) * angleStep;
+                ring[(size_t) i] = { -behind, now.phaseA - direction * behind, now.phi, now.radius01 };
             }
 
             writeIndex = 0;              // next slot to overwrite is the oldest
-            newestGridPhase = now.phaseA;
             live = now;
             primed = true;
         }
@@ -79,38 +86,46 @@ namespace dnaorbit::ui
             }
 
             const double previousPhase = live.phaseA;
-            double dPhase = now.phaseA - previousPhase;
+            const double dPhase = now.phaseA - previousPhase;
+            const double distance = std::abs (dPhase);
 
-            // Went backwards, or so far ahead that catching up is pointless
-            // (a long message-thread stall): resynthesise instead of looping.
-            if (dPhase < 0.0 || dPhase > (double) size * angleStep)
+            // So far away that catching up is pointless (a long message-thread
+            // stall, or the engine was reset): resynthesise instead of looping.
+            if (distance > (double) size * angleStep)
             {
                 reset (now);
                 return;
             }
 
+            if (distance > 0.0)
+                direction = dPhase > 0.0 ? 1.0 : -1.0;
+
             // Unwrap phi relative to the previous value. phi moves by at most
             // maxRateDifference * dPhase per poll, so this is never ambiguous.
             const double targetPhi = previousPhi() + orbitmath::shortestAngleDelta (previousPhi(), now.phi);
+            const double targetTravel = liveTravel + distance;
 
             int guard = 0;
-            while (now.phaseA - newestGridPhase >= angleStep && guard++ < size)
+            while (targetTravel - newestTravel >= angleStep && guard++ < size)
             {
-                const double gridPhase = newestGridPhase + angleStep;
-                const double t = dPhase > 1.0e-12
-                               ? std::clamp ((gridPhase - previousPhase) / dPhase, 0.0, 1.0)
+                const double gridTravel = newestTravel + angleStep;
+                const double t = distance > 1.0e-12
+                               ? std::clamp ((gridTravel - liveTravel) / distance, 0.0, 1.0)
                                : 1.0;
 
-                ring[(size_t) writeIndex] = { gridPhase,
+                ring[(size_t) writeIndex] = { gridTravel,
+                                              previousPhase + dPhase * t,
                                               previousPhi() + (targetPhi - previousPhi()) * t,
                                               live.radius01 + (now.radius01 - live.radius01) * t };
 
                 writeIndex = (writeIndex + 1) % size;
-                newestGridPhase = gridPhase;
+                newestTravel = gridTravel;
+                sequence = (sequence + 1) % sequenceModulus;
             }
 
             live = now;
             live.phi = targetPhi;
+            liveTravel = targetTravel;
         }
 
         /** ageIndex 0 is the newest stored sample, size-1 the oldest. */
@@ -130,7 +145,18 @@ namespace dnaorbit::ui
         double ageOf (int ageIndex) const noexcept
         {
             const double span = visibleTurns * orbitmath::twoPi;
-            return std::clamp ((live.phaseA - at (ageIndex).phaseA) / span, 0.0, 1.0);
+            return std::clamp ((liveTravel - at (ageIndex).travel) / span, 0.0, 1.0);
+        }
+
+        /**
+         * Identifies a stored sample for as long as it exists, although its
+         * ageIndex grows with every new entry. Anything drawn on only some of
+         * the samples (nodes, rungs) must pick them by this, or it hops from
+         * sample to sample instead of travelling with the helix.
+         */
+        int sequenceOf (int ageIndex) const noexcept
+        {
+            return (sequence - ageIndex + 2 * sequenceModulus) % sequenceModulus;
         }
 
         const Live& liveState() const noexcept { return live; }
@@ -141,7 +167,12 @@ namespace dnaorbit::ui
 
         std::array<Sample, (size_t) size> ring {};
         int writeIndex = 0;
-        double newestGridPhase = 0.0;
+        double newestTravel = 0.0;
+        double liveTravel = 0.0;
+        double direction = 1.0;
+        /** Divisible by every stride the view uses. */
+        static constexpr int sequenceModulus = 840;
+        int sequence = 0;
         Live live {};
         bool primed = false;
     };

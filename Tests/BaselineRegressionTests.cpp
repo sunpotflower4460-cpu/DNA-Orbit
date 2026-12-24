@@ -134,7 +134,12 @@ namespace
 
             beginTest ("Correlated stereo input, pink-ish noise - schema 1 baseline fingerprint");
             {
-                const Fingerprint expected { 0.105009, 0.11667, 0.274519, 0.299682, 67.5208 };
+                // Re-derived once, on purpose, for ADR-017: about +0.4 dB, all
+                // of it treble that the 3rd-order delay interpolator used to
+                // lose. With that interpolator put back into the new engine the
+                // original numbers { 0.105009, 0.11667, 0.274519, 0.299682,
+                // 67.5208 } still come out, so nothing else moved.
+                const Fingerprint expected { 0.109701, 0.122585, 0.284358, 0.311923, 68.7383 };
                 expectFingerprint (*this, runScenario (true, false, true), expected, "stereo-correlated/noise");
             }
 

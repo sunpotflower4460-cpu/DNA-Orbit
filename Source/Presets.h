@@ -17,7 +17,8 @@ namespace dnaorbit::presets
 {
     struct Preset
     {
-        const char* name; // UTF-8; wrap with dnaorbit::ui::jp() before display.
+        const char* category; // UTF-8, like name; presets of a category are contiguous.
+        const char* name;     // UTF-8; wrap with dnaorbit::ui::jp() before display.
         float rateHz;
         bool  sync;
         int   division;
@@ -62,11 +63,23 @@ namespace dnaorbit::presets
     // throughout: it changes tone rather than intensity, and unlike these
     // values it has no measured backing yet (see ADR-006 and
     // MANUAL_REQUIRED.md).
+    //
+    // Two presets follow the song (Sync + Host Lock). Their rateHz is what
+    // they fall back to where no host tempo exists, e.g. in the Standalone,
+    // and matches their division at 120 BPM.
+    //
+    //                                          rate  sync div radius depth  symm  twist core  null    mix  out  auto  bed    bass  char mode start  cw    byp    mono
     inline const Preset presets[] = {
-        { "ボーカルを広げる", 0.13f, false, 2,  85.0f, 65.0f, 100.0f, 5.0f,  5.0f, false, 62.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
-        { "パッドを回す",     0.18f, false, 2, 100.0f, 85.0f, 100.0f, 8.0f,  5.0f, false, 70.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
-        { "ギターに揺らぎ",   0.11f, false, 2,  90.0f, 75.0f,  88.0f, 7.0f, 10.0f, false, 60.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
-        { "シンセを速く回す", 0.60f, false, 2, 100.0f, 85.0f, 100.0f, 9.0f,  0.0f, false, 65.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "歌・楽器", "ボーカルを広げる",     0.13f, false, 2,  85.0f, 65.0f, 100.0f, 5.0f,  5.0f, false, 62.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "歌・楽器", "ギターに揺らぎ",       0.11f, false, 2,  90.0f, 75.0f,  88.0f, 7.0f, 10.0f, false, 60.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "歌・楽器", "ピアノに空気感",       0.09f, false, 2,  90.0f, 50.0f, 100.0f, 9.0f,  5.0f, false, 52.0f, 0.0f, true, 85.0f, 150.0f, 0, 0, 0.0f, true, false, false },
+        { "歌・楽器", "ドラムに空間を足す",   0.25f, false, 2,  95.0f, 40.0f, 100.0f, 3.0f,  0.0f, false, 48.0f, 0.0f, true, 90.0f, 200.0f, 0, 0, 0.0f, true, false, false },
+        { "シンセ・パッド", "パッドを回す",     0.18f, false, 2, 100.0f, 85.0f, 100.0f, 8.0f,  5.0f, false, 70.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "シンセ・パッド", "シンセを速く回す", 0.60f, false, 2, 100.0f, 85.0f, 100.0f, 9.0f,  0.0f, false, 65.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "シンセ・パッド", "背後へ深く沈む",   0.08f, false, 2, 100.0f, 100.0f, 100.0f, 10.0f, 0.0f, false, 70.0f, 0.0f, true, 70.0f, 120.0f, 2, 0, 0.0f, true, false, false },
+        { "曲に合わせる", "1小節で1周",         0.50f, true,  2, 100.0f, 70.0f, 100.0f, 6.0f,  0.0f, false, 62.0f, 0.0f, true, 70.0f, 120.0f, 0, 2, 0.0f, true, false, false },
+        { "曲に合わせる", "拍で刻む",           2.00f, true,  4, 100.0f, 35.0f, 100.0f, 4.0f,  0.0f, false, 60.0f, 0.0f, true, 70.0f, 150.0f, 0, 2, 0.0f, true, false, false },
+        { "実験", "実験:漂う中心",             0.30f, false, 2, 100.0f, 80.0f,  50.0f, 8.0f,  0.0f, false, 65.0f, 0.0f, true, 70.0f, 120.0f, 1, 0, 0.0f, true, false, false },
         // NULL CORE removes the Wet signal's Mid content entirely, which
         // Auto Gain's makeup formula does not model (it assumes a normal
         // strand+core reconstruction) - measured ~2.9dB quiet in stereo at
@@ -76,10 +89,26 @@ namespace dnaorbit::presets
         // same amount, it directly undoes the mono-cancellation the preset
         // exists to demonstrate - so the ~2.9dB stereo dip is left as an
         // honest, measured consequence of removing Mid content, not masked.
-        { "実験:中心を消す", 0.06f, false, 2, 100.0f, 70.0f, 100.0f, 8.0f,  0.0f, true,  60.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
+        { "実験", "実験:中心を消す",           0.06f, false, 2, 100.0f, 70.0f, 100.0f, 8.0f,  0.0f, true,  60.0f, 0.0f, true, 70.0f, 120.0f, 0, 0, 0.0f, true, false, false },
     };
 
     inline constexpr int numPresets = (int) (sizeof (presets) / sizeof (presets[0]));
+
+    /** Index of the preset with this UTF-8 name, or -1. Names are what projects store, so never rename one lightly. */
+    inline int indexOf (const juce::String& name)
+    {
+        for (int i = 0; i < numPresets; ++i)
+            if (name == juce::String (juce::CharPointer_UTF8 (presets[i].name)))
+                return i;
+        return -1;
+    }
+
+    inline const Preset& named (const char* utf8Name)
+    {
+        const int index = indexOf (juce::String (juce::CharPointer_UTF8 (utf8Name)));
+        jassert (index >= 0);
+        return presets[juce::jmax (0, index)];
+    }
 
     /**
      * Sets every parameter from the preset, so the resulting sound never
@@ -96,6 +125,11 @@ namespace dnaorbit::presets
     inline void apply (juce::AudioProcessorValueTreeState& apvts, const Preset& preset,
                         juce::UndoManager* undoManagerForOneStep = nullptr)
     {
+        // Parameter edits reach the undo history only when APVTS flushes them,
+        // up to half a second late. Flush on both sides of the transaction, so
+        // this step holds the whole preset and nothing but the preset.
+        apvts.copyState();
+
         if (undoManagerForOneStep != nullptr)
             undoManagerForOneStep->beginNewTransaction (juce::String (juce::CharPointer_UTF8 (preset.name)));
 
@@ -125,46 +159,52 @@ namespace dnaorbit::presets
         set (params::directionID, preset.clockwise ? 0.0f : 1.0f);
         set (params::softBypassID, preset.softBypass ? 1.0f : 0.0f);
         set (params::monoPreviewID, preset.monoPreview ? 1.0f : 0.0f);
+
+        // Part of the same step, so undoing the preset also undoes its name.
+        apvts.state.getOrCreateChildWithName (params::uiStateNodeID, nullptr)
+            .setProperty (params::presetNamePropertyID,
+                          juce::String (juce::CharPointer_UTF8 (preset.name)), undoManagerForOneStep);
+        apvts.copyState();
     }
 
     /**
-     * True if every parameter currently sits at the preset's stored value
-     * (within a small tolerance for float round-trip through the
-     * normalised 0-1 range). Used to drive a "Modified" indicator: once the
-     * user nudges anything after picking a preset, this goes false.
+     * True if every parameter the preset defines currently sits at the
+     * preset's value. Drives the "Modified" indicator.
+     *
+     * Compared on the normalised 0-1 scale, so the tolerance means the same
+     * thing for every parameter. (An absolute one does not: 0.05 is nothing on
+     * a percentage, but on Rate it is the difference between 7.7 and 12.5
+     * seconds per turn, which used to go unnoticed.)
+     *
+     * Soft Bypass and Mono Preview are ignored: they are listening tools, and
+     * bypassing to compare is not a modification of the sound.
      */
-    inline bool matchesCurrentState (const juce::AudioProcessorValueTreeState& apvts, const Preset& preset) noexcept
+    inline bool matchesCurrentState (const juce::AudioProcessorValueTreeState& apvts, const Preset& preset)
     {
-        auto isClose = [&apvts] (const char* id, float actual, float tolerance = 0.05f)
+        const auto matches = [&apvts] (const char* id, float actual)
         {
-            auto* raw = apvts.getRawParameterValue (id);
-            return raw != nullptr && std::abs (raw->load() - actual) <= tolerance;
-        };
-        auto isOn = [&apvts] (const char* id, bool actual)
-        {
-            auto* raw = apvts.getRawParameterValue (id);
-            return raw != nullptr && (raw->load() > 0.5f) == actual;
+            const auto* parameter = apvts.getParameter (id);
+            return parameter != nullptr
+                && std::abs (parameter->getValue() - parameter->convertTo0to1 (actual)) <= 1.0e-3f;
         };
 
-        return isClose (params::rateID, preset.rateHz)
-            && isOn (params::syncID, preset.sync)
-            && isClose (params::divisionID, (float) preset.division, 0.5f)
-            && isClose (params::radiusID, preset.radius)
-            && isClose (params::depthID, preset.depth)
-            && isClose (params::symmetryID, preset.symmetry)
-            && isClose (params::twistID, preset.twist)
-            && isClose (params::coreID, preset.core)
-            && isOn (params::nullCoreID, preset.nullCore)
-            && isClose (params::mixID, preset.mix)
-            && isClose (params::outputID, preset.output)
-            && isOn (params::autoGainID, preset.autoGain)
-            && isClose (params::stereoPreserveID, preset.stereoPreserve)
-            && isClose (params::bassAnchorHzID, preset.bassAnchorHz, 1.0f)
-            && isClose (params::characterID, (float) preset.character, 0.5f)
-            && isClose (params::phaseModeID, (float) preset.phaseMode, 0.5f)
-            && isClose (params::startPhaseID, preset.startPhaseDeg, 1.0f)
-            && isOn (params::directionID, ! preset.clockwise) // choice index 1 (CCW) == "on"
-            && isOn (params::softBypassID, preset.softBypass)
-            && isOn (params::monoPreviewID, preset.monoPreview);
+        return matches (params::rateID, preset.rateHz)
+            && matches (params::syncID, preset.sync ? 1.0f : 0.0f)
+            && matches (params::divisionID, (float) preset.division)
+            && matches (params::radiusID, preset.radius)
+            && matches (params::depthID, preset.depth)
+            && matches (params::symmetryID, preset.symmetry)
+            && matches (params::twistID, preset.twist)
+            && matches (params::coreID, preset.core)
+            && matches (params::nullCoreID, preset.nullCore ? 1.0f : 0.0f)
+            && matches (params::mixID, preset.mix)
+            && matches (params::outputID, preset.output)
+            && matches (params::autoGainID, preset.autoGain ? 1.0f : 0.0f)
+            && matches (params::stereoPreserveID, preset.stereoPreserve)
+            && matches (params::bassAnchorHzID, preset.bassAnchorHz)
+            && matches (params::characterID, (float) preset.character)
+            && matches (params::phaseModeID, (float) preset.phaseMode)
+            && matches (params::startPhaseID, preset.startPhaseDeg)
+            && matches (params::directionID, preset.clockwise ? 0.0f : 1.0f);
     }
 }

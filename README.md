@@ -42,7 +42,7 @@ mode; polarity inversion is never used to create the "empty centre" effect.
 | Intended use | Everyday music production | Deliberate, occasional sound-design effect |
 
 When NULL CORE is switched on, the UI shows a persistent red warning —
-**「NULL CORE — モノラルで消える可能性があります」** — and the toggle itself is
+**「NULL CORE — モノラルにするとエフェクト音が消えます」** — and the toggle itself is
 red. The warning tracks the *parameter*, so it stays correct under host
 automation and preset loads, not just UI clicks. Switching NULL CORE on/off
 crossfades over ~120 ms to avoid clicks. The **Core** knob (adds a centred copy of the source into the Wet
@@ -51,10 +51,19 @@ exactly the Mid content Core would add — this is expected, not a bug.
 
 ## 3. The interface
 
-The window is split into a 基本 (Basic) tab and a 詳細 (Detail) tab, with the
-3D visualiser always visible between them. UI text is Japanese.
+The window has four fixed areas; UI text is Japanese (see ADR-019).
 
-**基本 (Basic)** — four knobs only, plus action-named presets:
+- **Header** (always visible) — the preset menu with ◀ ▶ and 戻す (revert),
+  undo/redo, **A/B comparison** with a copy button, **モノ確認** (Mono
+  Preview) and **バイパス** (the same state as the host's own Bypass).
+- **Read-outs** — whether the centre axis is locked, how long one turn
+  *really* takes right now (whatever decides it), both strands' positions and
+  their midpoint, L/R correlation, and output peaks with an over-0dB warning.
+- **The 3D visualiser**, which is also a control: drag sideways for 広がり,
+  up/down for 立体感, wheel for 速さ, double-click to reset the first two.
+- **The control panel**, with two tabs:
+
+**基本 (Basic)**
 
 | Label | Parameter | Meaning |
 |---|---|---|
@@ -63,31 +72,21 @@ The window is split into a 基本 (Basic) tab and a 詳細 (Detail) tab, with th
 | 立体感 | `depth` | Front/back depth |
 | 効果量 | `mix` | Blend against the dry signal |
 
-Presets are named after what they do rather than what they are — 
-ボーカルを広げる / パッドを回す / ギターに揺らぎ / シンセを速く回す /
-実験:中心を消す — so the plugin is usable before touching a knob.
+**詳細 (Detail)** — grouped as 動き (テンポ同期, 1周の長さ, 位相, 方向,
+対称性, 開始位相), 空間と音色 (ステレオ保持, ねじれ, 低音アンカー, 音色)
+and ミックス (中心の芯, 出力, 音量補正, NULL CORE).
 
-A **バイパス (Soft Bypass)** toggle and a **モノ確認 (Mono Preview)** toggle
-sit in the top bar and stay visible on both tabs — Soft Bypass is an
-in-plugin Bypass independent of the host's own Bypass, and Mono Preview
-folds the output to mono for a quick mono-compatibility check. Both are
-always reachable and automatable regardless of host. See below.
+Every knob: **Shift**-drag for fine adjustment, double-click or Alt-click to
+reset, click the value to type one, arrow keys when focused, right-click for a
+menu that includes the host's own entries for that parameter (automation,
+MIDI learn, …) where the host provides them.
 
-**詳細 (Detail)** — テンポ同期 + 分割, 対称性, ねじれ, 中心の芯, 出力,
-ステレオ保持, 低音アンカー, 開始位相, 音量自動補正, NULL CORE (marked in
-red), 音色 (Character), and 位相/方向 (Phase Mode/Direction). Every control
-has a Japanese tooltip.
-
-A status line under the helix says what is actually driving the orbit right
-now. This is not decoration: with Sync on and a host tempo available, the
-Rate knob is **ignored entirely** in favour of BPM x Division, so without it
-you would turn 速さ, hear nothing change, and have no way to know why. The
-knob dims and its hint switches to 「テンポ同期中は無効」 in that state. If
-Sync is on but the host reports no tempo, the line says so in a warning
-colour rather than showing a bare "SYNC" badge — the orbit is genuinely
-free-running off the Rate knob then, and claiming otherwise would be a lie.
-The same line reports Host Lock state, and only says the phase is locked to
-the song while the transport is actually running. See ADR-014.
+A control that currently has no effect is dimmed and says so: 速さ while the
+tempo or the song position decides the rate, 中心の芯 under NULL CORE, 開始位相
+in Free mode, the cycle length when nothing is synced. The line at the panel's
+top right says what drives the orbit; if Sync is on but the host reports no
+tempo, it warns that the orbit is running off 速さ instead of showing a bare
+"SYNC". See ADR-014.
 
 ### The 3D visualiser
 
@@ -102,9 +101,9 @@ This makes the "+/- rotating, centre = 0" behaviour directly visible:
 - The **centre line** is the running midpoint of the two strands, drawn over a
   dead-straight reference axis. At Symmetry 100% it sits exactly on that
   reference; below 100% it visibly waves off it and turns orange.
-- The **readout** shows the physics literally — e.g. `A +0.069 / B -0.069 /
-  中心 0.0000` when locked, versus `A -0.247 / B -0.797 / 中心 -0.5223` with
-  103° of phase error when drifting.
+- The **readout** shows the physics literally — e.g. A +0.617 / B −0.617 /
+  中心 0.000 when locked, versus A −0.231 / B −0.798 / 中心 −0.515 with 103° of
+  phase error when drifting.
 - The **top-down inset** shows the true instantaneous orbit (an ellipse, since
   only x is scaled by Radius) with A and B antipodal, plus a trail of the
   centroid's wander.
@@ -114,8 +113,9 @@ sorting, shaded sphere sprites with specular and rim lighting — rasterised
 through JUCE's normal 2D API. That means Direct2D on Windows and CoreGraphics
 on macOS, i.e. GPU-composited, **without ever creating an OpenGL context** and
 so without the context-loss and DAW-conflict failures that come with one.
-Frame cost is measured at runtime and quality steps down automatically if it
-exceeds budget.
+It follows the display's refresh and draws at its physical resolution. Frame
+cost is measured at runtime, and if it exceeds its budget the same helix is
+drawn with fewer points, less often.
 
 ## 4. Parameters
 
@@ -138,9 +138,9 @@ exceeds budget.
 | Character | `character` | Natural / Vivid / Deep | **Natural** | How strongly the back position is coloured (attenuation/cutoff/delay). Natural reproduces this plugin's original fixed sound exactly; Vivid and Deep darken and delay the back position progressively more |
 | Phase Mode | `phaseMode` | Free / Retrigger / Host Lock | **Free** | Free: unchanged continuous phase (no PPQ dependency). Retrigger: snaps to Start Phase the instant host playback starts. Host Lock: phase is continuously derived from the host's PPQ position. See below |
 | Start Phase | `startPhase` | 0 – 360° | 0° | The angle Retrigger snaps to, and the phase offset Host Lock's PPQ mapping is measured from. Has no audible effect while Phase Mode is Free |
-| Direction | `direction` | CW / CCW | **CW** | Rotation direction; also which way Host Lock's PPQ-derived phase advances |
-| Soft Bypass | `softBypass` | on/off | **off** | In-plugin Bypass, independent of the host's own Bypass. Crossfades the final output to Dry over ~30ms; the orbit/filters/smoothers keep running underneath it. See below |
-| Mono Preview | `monoPreview` | on/off | **off** | Monitoring-only: folds the final output down to mono over ~30ms, to check mono-compatibility. Applied after Soft Bypass, so it previews whatever is actually being heard. See below |
+| Direction | `direction` | CW / CCW | **CW** | Rotation direction, in every phase mode |
+| Soft Bypass | `softBypass` | on/off | **off** | Bypass; also exposed to the host as the plugin's own Bypass parameter (ADR-018). Crossfades the final output to Dry over ~30ms; the orbit/filters/smoothers keep running underneath it. See below |
+| Mono Preview | `monoPreview` | on/off | **off** | Monitoring-only: folds the final output down to mono over ~30ms, to check mono-compatibility. Applied after Soft Bypass, so it previews whatever is actually being heard. Ignored during offline rendering. See below |
 
 When host tempo is unavailable while Sync is on, the plugin falls back
 safely to the free-running Rate knob rather than guessing a tempo.
@@ -203,13 +203,14 @@ pending real-material listening rather than a confirmed final value.
 ### Bass Anchor
 
 Low frequencies panning and drifting with the orbit can make a kick or bass
-feel unstable. `bassAnchorHz` splits the input through a 4th-order
-Linkwitz-Riley crossover (`Source/dsp/CrossoverFilter.h`, reconstructs the
-input with flat magnitude and phase — verified by a 20Hz–20kHz sweep test,
-not just assumed): content below the crossover point bypasses the orbit
+feel unstable. `bassAnchorHz` splits the input in two
+(`Source/dsp/CrossoverFilter.h`): content below it bypasses the orbit
 entirely and is added straight into Wet at its original stereo position
-(undelayed, unpanned); only content above the crossover feeds the
-strands/Core/Stereo Preserve bed.
+(undelayed, unpanned); only the rest feeds the strands/Core/Stereo Preserve
+bed. The upper band is defined as *input minus lower band*, so the two always
+sum back to the exact input, phase included. That matters because Wet is mixed
+with Dry: the Linkwitz-Riley crossover used originally was flat in magnitude
+only, and cancelled against Dry by 15 dB at the crossover point (ADR-016).
 
 At the range minimum (20Hz, displayed as "Off") the crossover is not just
 narrowed to near-nothing — the DSP takes a dedicated bypass branch that
@@ -241,17 +242,17 @@ phase is integrated purely from Rate, with no dependency on PPQ at all.
 **Retrigger** snaps Strand A's angle to `startPhase`/`direction` the instant
 host playback transitions from stopped to playing, so every loop/replay
 starts from the same visual and audible position. **Host Lock** goes
-further: while playing, it continuously derives the target angle from the
+further: while playing, it derives the target angle from the
 host's PPQ position (`target = 2π · frac(direction · (ppq − phaseOffsetBeats)
 / cycleBeats)`, with `cycleBeats` following the Sync Division mapping and
-adjusted for the host's actual time signature, not just 4/4) and pulls
-toward it with a proportional controller — a small extra angular velocity
-proportional to the current error, added every sample. That converges
-within roughly 20-50ms with no overshoot (a stable first-order system) and,
-because it recomputes the target fresh every block, handles both ordinary
-per-block drift and large transport jumps (loop points, scrubbing) through
-the same mechanism rather than needing special-cased ramp state. See
-`docs/commercial-upgrade/decisions/ADR-007-host-phase-lock.md` for the full
+adjusted for the host's actual time signature, not just 4/4), and advances it
+within the block at the host's tempo, so the orbit is where the song says it
+should be at any block size, including the very large ones of an offline
+bounce. Small errors decay with a 30 ms time constant. A transport jump
+(loop point, scrubbing) crossfades to the new position over 30 ms, without a
+click or a pitch sweep. If the host reports no position, the orbit free-runs.
+See `docs/commercial-upgrade/decisions/ADR-007-host-phase-lock.md` and
+`ADR-017-control-rate-engine.md` for the full
 design, including why Sync-on does not implicitly default `phaseMode` to
 Host Lock (kept fully independent and explicit, to avoid one parameter's
 default reacting to another's state).
@@ -262,14 +263,12 @@ needed** for any of these three new parameters.
 
 ### Soft Bypass
 
-`softBypass` is an in-plugin Bypass, independent of the host's own Bypass
-(the top bar's バイパス toggle, visible on both tabs). It exists because
-Bypass automation quality/visibility varies a lot between hosts — this
-control is always reachable, always automatable, and behaves identically
-regardless of host.
+`softBypass` (the header's バイパス) is also what the plugin reports to the
+host as its Bypass parameter, so the host's button and the plugin's button are
+one state and both get the same click-free crossfade (ADR-018).
 
-Unlike the host Bypass fix in ADR-001 (which runs the engine against a
-scratch buffer to keep its internal state from freezing), Soft Bypass needs
+Unlike `processBlockBypassed()` (kept for hosts that do not use the parameter;
+it runs the engine against a scratch buffer, see ADR-001), Soft Bypass needs
 no separate code path at all: nothing upstream of the very last step in
 `HelixEngine::process()` ever branches on it, so Bass Anchor, Stereo
 Preserve, the orbit's angle, and every filter/smoother keep running
@@ -284,8 +283,7 @@ finalR += (dryR - finalR) * softBypassAmount
 Because this happens after Mix, Output trim, and Core, a fully-engaged Soft
 Bypass (`softBypassAmount == 1`) reproduces the input exactly, regardless of
 what Mix/Output/NULL CORE are set to — the same "Bypass means input==output"
-contract as the host's own Bypass, just reachable from inside the plugin and
-ramped instead of instant. See
+contract as any host's Bypass, ramped instead of instant. See
 `docs/commercial-upgrade/decisions/ADR-008-soft-bypass.md` for the full
 design and why 30ms was chosen (a little faster than NULL CORE's 120ms
 mode-switch crossfade, since Bypass is meant to feel immediate).
@@ -295,7 +293,7 @@ processing — no state-schema bump was needed.
 
 ### Mono Preview
 
-`monoPreview` (the top bar's モノ確認 toggle, visible on both tabs) is a
+`monoPreview` (the header's モノ確認) is a
 monitoring-only utility: it folds the final output down to mono over the
 same 30ms linear ramp as Soft Bypass, to check mono-compatibility (whether
 the stereo image collapses or cancels when summed to mono).
@@ -324,6 +322,17 @@ button previews.
 **Compatibility**: off (the default) is exactly this engine's normal
 processing — no state-schema bump was needed.
 
+Because it is a listening aid, it is ignored while the host renders offline:
+leaving it on by accident cannot turn a bounce into mono (ADR-018).
+
+### A/B comparison
+
+The A/B button swaps every sound parameter (and the preset name) with a second
+stored setting; A→B / B→A copies the audible one over the other. Both are
+saved with the project. Bypass and Mono Preview are not part of a slot.
+Switching clears the undo history, since undoing a step made on A while B is
+audible would produce a mixture of the two. See `Source/AbCompare.h`.
+
 ### Undo/Redo
 
 Every parameter change and preset application supports Ctrl+Z / Ctrl+Shift+Z
@@ -351,31 +360,32 @@ never called at all, regardless of `setWantsKeyboardFocus()`).
 
 ### Presets
 
-Selectable from the プリセット menu in the 基本 tab. Defined in
-`Source/Presets.h` (GUI-independent, unit-tested) as a point in the full
-20-parameter space — Sync, Division, Output, Auto Gain, Stereo Preserve,
-Bass Anchor, Character, Host Phase Lock, Soft Bypass and Mono Preview are
-set explicitly by every preset (Sync off, Division 1 bar, Output 0 dB,
-Auto Gain on, Stereo Preserve 70%, Bass Anchor 120 Hz, Character Natural,
-Phase Mode Free, Soft Bypass off, Mono Preview off, unless noted below), so
-choosing a preset is
-deterministic: the result never depends on what was set before. The values
-are then saved with the project like any other setting.
+Selectable from the header menu on either tab. Defined in `Source/Presets.h`
+(GUI-independent, unit-tested) as a point in the full 20-parameter space, so
+choosing one is deterministic: the result never depends on what was set
+before, and it is a single undo step. The chosen preset's name is saved with
+the project, and 戻す becomes available once anything has been changed.
 
-Once you nudge anything after picking a preset, a 元に戻す (Revert) button
-appears next to the menu to snap back to the preset's exact values.
+Unless noted: Sync off, Phase Mode Free, clockwise, Output 0 dB, Auto Gain on,
+Stereo Preserve 70%, Bass Anchor 120 Hz, Character Natural.
 
-Intensity was re-tuned from measurements (`Tools/PresetIntensityAnalysis.cpp`)
-after the original values proved too subtle to hear — see
-`docs/commercial-upgrade/decisions/ADR-010-preset-intensity.md`.
-
-| Preset | Rate | Radius | Depth | Symmetry | Twist | Core | Mix | Null Core |
+| Preset | Rate | Radius | Depth | Symmetry | Twist | Core | Mix | Differs in |
 |---|---|---|---|---|---|---|---|---|
-| ボーカルを広げる | 0.13 Hz | 85% | 65% | 100% | 5 ms | 5% | 62% | off |
-| パッドを回す | 0.18 Hz | 100% | 85% | 100% | 8 ms | 5% | 70% | off |
-| ギターに揺らぎ | 0.11 Hz | 90% | 75% | 88% | 7 ms | 10% | 60% | off |
-| シンセを速く回す | 0.60 Hz | 100% | 85% | 100% | 9 ms | 0% | 65% | off |
-| 実験:中心を消す | 0.06 Hz | 100% | 70% | 100% | 8 ms | 0% | 60% | **on** |
+| ボーカルを広げる | 0.13 Hz | 85% | 65% | 100% | 5 ms | 5% | 62% | |
+| ギターに揺らぎ | 0.11 Hz | 90% | 75% | 88% | 7 ms | 10% | 60% | |
+| ピアノに空気感 | 0.09 Hz | 90% | 50% | 100% | 9 ms | 5% | 52% | Preserve 85%, Anchor 150 Hz |
+| ドラムに空間を足す | 0.25 Hz | 95% | 40% | 100% | 3 ms | 0% | 48% | Preserve 90%, Anchor 200 Hz |
+| パッドを回す | 0.18 Hz | 100% | 85% | 100% | 8 ms | 5% | 70% | |
+| シンセを速く回す | 0.60 Hz | 100% | 85% | 100% | 9 ms | 0% | 65% | |
+| 背後へ深く沈む | 0.08 Hz | 100% | 100% | 100% | 10 ms | 0% | 70% | Character Deep |
+| 1小節で1周 | synced, 1 bar | 100% | 70% | 100% | 6 ms | 0% | 62% | Host Lock |
+| 拍で刻む | synced, 1/4 bar | 100% | 35% | 100% | 4 ms | 0% | 60% | Host Lock, Anchor 150 Hz |
+| 実験:漂う中心 | 0.30 Hz | 100% | 80% | 50% | 8 ms | 0% | 65% | Character Vivid |
+| 実験:中心を消す | 0.06 Hz | 100% | 70% | 100% | 8 ms | 0% | 60% | NULL CORE on |
+
+The first, second, fifth, sixth and last were tuned from measurements after a
+listening report (ADR-010). The others were only checked with the same
+measurements (`Tools/PresetIntensityAnalysis.cpp`), not by ear.
 
 ### Level matching (Auto Gain)
 
@@ -389,7 +399,8 @@ current geometry — it is **deterministic, not an RMS follower, so it cannot
 pump**. Each channel carries three copies of the source at different delays
 (strand A, strand B, and the undelayed Core), so the estimate sums their
 powers plus the pairwise cross terms, weighted by a coherence factor from each
-pair's delay difference.
+pair's delay difference. The makeup applies to the strands and Core only: the
+anchored bass and the stereo bed were never attenuated, so they need none.
 
 Measured result across an 81-point radius/depth/twist/core sweep: worst
 deviation **-1.20 dB**; a tonal source lands at **-0.18 dB**. Two deliberate
@@ -405,14 +416,16 @@ Switch Auto Gain off in the 詳細 tab to get the raw, uncompensated wet level.
 
 ## 5. Signal flow
 
-Order below matches `HelixEngine::process()` exactly, per sample.
+Order below matches `HelixEngine::process()`. Audio runs per sample; the
+controls (positions, gains, delays) are computed every 16 samples and
+interpolated, on a grid independent of the host's block size (ADR-017).
 
 ```
 Input (sanitised: a non-finite sample becomes silence)
   |
   +- Dry path (kept untouched) ----------------------------------------+
   |                                                                     |
-  +- Bass Anchor: 4th-order Linkwitz-Riley split                       |
+  +- Bass Anchor: phase-exact split (High = input - Low)               |
        |    (at 20Hz/"Off" a dedicated branch skips this entirely,     |
        |     so the orbit band is the raw input)                        |
        |                                                                |
@@ -422,10 +435,10 @@ Input (sanitised: a non-finite sample becomes silence)
             |                                                    |      |
             +- Strand A: Mid -> orbit pos -> depth gain ->        |      |
             |            depth LPF -> fractional delay ->         |      |
-            |            equal-power pan ------------------+      |      |
+            |            equal-power pan x Auto Gain -----+      |      |
             +- Strand B: Mid -> (+ twist delay) -> same ---+      |      |
             |                                              |      |      |
-            +- Core: Mid, centred ------------------------+       |      |
+            +- Core: Mid, centred, x Auto Gain -----------+       |      |
             |                                              |      |      |
             +- Stereo Preserve bed: +p*Side / -p*Side ----+       |      |
                (non-orbiting; bedL + bedR == 0 identically)|      |      |
@@ -433,8 +446,6 @@ Input (sanitised: a non-finite sample becomes silence)
                                                           |             |
                                             [optional] NULL CORE        |
                                                    (Wet only)           |
-                                                          |             |
-                                        Auto Gain wet makeup            |
                                                           |             |
                           Correlation-aware Dry/Wet mix <--------------+
                         (equal-power law, corrected by the running
@@ -605,11 +616,10 @@ built-in `UnitTest` framework:
   that a phase error visibly displaces it, that a long message-thread stall
   resynthesises rather than looping, and that the projection fits inside the
   component at every supported window size and never folds over.
-- **CrossoverFilter** — that Low + High reconstructs the input within
-  0.5dB of flat across a 20Hz-20kHz sweep (Linkwitz-Riley's defining
-  property, measured rather than assumed), that Low/High are near-silent on
-  the wrong side of the crossover, silence-in/silence-out, and finite output
-  across sample rates and extreme crossover frequencies.
+- **CrossoverFilter** — that Low + High reconstructs the input exactly,
+  sample for sample, that Low/High are attenuated on the wrong side of the
+  crossover, silence-in/silence-out, and finite output across sample rates
+  and extreme crossover frequencies.
 - **BassAnchor** — that 20Hz (Off) is bit-identical to never having Bass
   Anchor at all, that low-frequency content stays tied to its input channel
   instead of being smeared by orbit panning, that high-frequency content
@@ -644,9 +654,8 @@ built-in `UnitTest` framework:
 - **TailLength** — measures how long the engine keeps producing output above
   -60dBFS after its input goes silent, and asserts `getTailLengthSeconds()`
   covers it, at 44.1/48/96/192kHz. Covers the real worst case — the lowest
-  *engaged* Bass Anchor crossover (21Hz; 20Hz takes the bypass branch), whose
-  4th-order ringing runs to ~73ms and was being under-reported as 50ms before
-  ADR-013.
+  *engaged* Bass Anchor crossover (21Hz; 20Hz takes the bypass branch), which
+  rings for up to about 67ms.
 - **UndoRedo** — that `apvts` is wired to the processor's own UndoManager,
   that undoing/redoing a single parameter change works, that multiple
   changes grouped into one transaction undo/redo together (the mechanism
@@ -657,6 +666,16 @@ built-in `UnitTest` framework:
   width (1 - L/R correlation) on a mono-centred test signal, guarding
   against the presets silently drifting back to the barely-audible values
   ADR-010 replaced after a listening report.
+
+- **EngineQuality** — no notch or bass boost at the default settings, Host
+  Lock on the song position at any block size and in both directions, output
+  independent of block size, no clicks from Character, Bass Anchor or
+  transport jumps, Direction in Free mode, recovery from NaN/Inf/huge samples,
+  and the delay interpolator's treble response.
+- **ProcessorBehaviour** — host Bypass, Mono Preview offline, 3/4 bars under
+  Sync, `reset()`, A/B comparison, presets as one undo step, modification
+  detection, legacy projects leaving nothing to undo, the editor's size and
+  tab surviving a reload, and every displayed value being accepted as input.
 
 ## 10. Where the build output lands
 
@@ -700,7 +719,8 @@ tiers' terms.
   Windows (Yu Gothic UI) have one by default; on Linux install
   `fonts-noto-cjk`, otherwise the labels fall back to a face with no CJK
   coverage.
-- Sync Division assumes a 4/4 time signature when converting bars to beats.
+- Sync Division uses the host's time signature, or 4/4 if it reports none.
+- The interface is Japanese only.
 - The back-position filter/delay/gain model (section 5) is a set of
   perceptual approximations, not a physically modelled 3D audio engine —
   by design, per the spec (no HRTF, no true binaural front/back cues).
@@ -723,14 +743,12 @@ cmake --build build --config Release -j --target DNAOrbitRenderShots
 ./build/DNAOrbitRenderShots <output-directory>
 ```
 
-It writes eight shots: a locked shot, a detail-tab shot, two drift shots, a
-NULL CORE shot, a Sync-without-host-tempo shot (the only way to see the
-inert-Rate warning in a headless environment), and the Detail tab rendered
-at both the minimum (780x540) and maximum (1600x1100) window sizes. The last
-two exist because a label that fits at the default 900px can still be
-clipped to an ellipsis at the minimum — which is exactly how the top bar's
-toggle labels were found to be disappearing (ADR-014). Off by default
-(`DNA_ORBIT_BUILD_TOOLS=OFF`).
+It writes fourteen shots at 2x resolution: both tabs, a preset, two drift
+shots, counter-clockwise rotation, NULL CORE, bypass, Sync without a host
+tempo, Host Lock with a simulated 120 BPM transport, and both tabs at the
+minimum (780x540) and maximum (1600x1100) window sizes. The last four exist
+because a label that fits at the default size can still be clipped at the
+minimum (ADR-014). Off by default (`DNA_ORBIT_BUILD_TOOLS=OFF`).
 
 ### Other developer tools
 
@@ -760,7 +778,7 @@ All behind the same `-DDNA_ORBIT_BUILD_TOOLS=ON` flag, none shipped:
 ## 14. Manual checks to run in a real DAW before shipping
 
 - [ ] Load in at least one DAW as VST3 (and AU, on macOS) and confirm the
-      plugin scans, loads, and its editor opens at 900×620, resizable
+      plugin scans, loads, and its editor opens at 940×660, resizable
       between 780×540 and 1600×1100.
 - [ ] Confirm all Japanese text renders correctly (no boxes or garbled
       characters) on the target OS, at both small and large window sizes.
@@ -776,12 +794,12 @@ All behind the same `-DDNA_ORBIT_BUILD_TOOLS=ON` flag, none shipped:
 - [ ] Toggle Null Core repeatedly while playing audio; confirm the
       crossfade is click-free and the warning text appears/disappears.
 - [ ] Set 対称性 to 100% and watch the centre line: it should be dead
-      straight, sitting exactly on the reference axis, with 中心軸 固定 (0)
-      and a readout of A +x / B −x / 中心 0.0000. Lower it and confirm the
+      straight, sitting exactly on the reference axis, with 中心軸 固定
+      and a readout of A +x / B −x / 中心 0.000. Lower it and confirm the
       line visibly waves, turns orange, and the status becomes 中心軸 ゆらぎ.
       Return it to 100% and confirm it re-locks smoothly within ~0.2 s
       rather than snapping.
-- [ ] Toggle 音量自動補正 while playing and sweep 効果量 0→100%; with it on
+- [ ] Toggle 音量補正 while playing and sweep 効果量 0→100%; with it on
       the perceived level should stay put, with it off it should drop.
 - [ ] Sum a HELIX-mode mix to mono and confirm the signal does **not**
       disappear. Sum a NULL CORE mix to mono and confirm the Wet portion

@@ -10,7 +10,7 @@
 
 ## 状態
 
-- Accepted
+- Accepted(比例制御はADR-017で置き換え)
 
 ## 題名
 

@@ -51,7 +51,7 @@ namespace dnaorbit::params
      *       and Tests/BaselineRegressionTests.cpp). A genuinely fresh
      *       instance (nothing loaded) gets the parameter's declared default
      *       instead.
-     *   3 - adds Bass Anchor (bassAnchorHzID): a Linkwitz-Riley crossover
+     *   3 - adds Bass Anchor (bassAnchorHzID): a phase-exact crossover
      *       splits input into a low band (kept as a direct, non-orbiting
      *       stereo-image-preserving anchor) and a high band (which alone
      *       feeds the strands/Core/Stereo-Preserve-bed machinery). At the
@@ -97,6 +97,8 @@ namespace dnaorbit::params
     inline constexpr const char* editorPagePropertyID   = "editorPage";
     inline constexpr const char* editorWidthPropertyID  = "editorWidth";
     inline constexpr const char* editorHeightPropertyID = "editorHeight";
+    /** Name of the factory preset last picked; empty/absent = none. */
+    inline constexpr const char* presetNamePropertyID   = "presetName";
 
     inline constexpr float rateMinHz = 0.02f;
     inline constexpr float rateMaxHz = 4.0f;
@@ -167,6 +169,24 @@ namespace dnaorbit::params
         return juce::jlimit ((double) rateMinHz, (double) rateMaxHz, 1.0 / secondsPerCycle);
     }
 
+    /** "80" rather than "80.00"; one decimal only where there is one to show. */
+    inline juce::String formatNumber (float value, int maxDecimals = 1)
+    {
+        const float scale = std::pow (10.0f, (float) maxDecimals);
+        const float rounded = std::round (value * scale) / scale;
+        return juce::approximatelyEqual (rounded, std::round (rounded))
+             ? juce::String (juce::roundToInt (rounded))
+             : juce::String (rounded, maxDecimals);
+    }
+
+    inline juce::AudioParameterFloatAttributes numberAttributes (const juce::String& label)
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withLabel (label)
+            .withStringFromValueFunction ([] (float value, int) { return formatNumber (value); })
+            .withValueFromStringFunction ([] (const juce::String& text) { return text.getFloatValue(); });
+    }
+
     inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     {
         std::vector<std::unique_ptr<juce::RangedAudioParameter>> paramList;
@@ -189,10 +209,12 @@ namespace dnaorbit::params
                 })
                 .withValueFromStringFunction ([] (const juce::String& text)
                 {
-                    const float seconds = text.getFloatValue();
-                    if (seconds <= 0.0f)
+                    // Seconds per turn, matching the display - or Hz if typed as such.
+                    const float number = text.getFloatValue();
+                    if (number <= 0.0f)
                         return rateDefaultHz;
-                    return juce::jlimit (rateMinHz, rateMaxHz, 1.0f / seconds);
+                    return juce::jlimit (rateMinHz, rateMaxHz,
+                                         text.containsIgnoreCase ("hz") ? number : 1.0f / number);
                 })));
 
         paramList.push_back (std::make_unique<juce::AudioParameterBool> (
@@ -204,27 +226,27 @@ namespace dnaorbit::params
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { radiusID, 1 }, "Radius",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), 80.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { depthID, 1 }, "Depth",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), 55.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { symmetryID, 1 }, "Symmetry",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), 100.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { twistID, 1 }, "Twist",
             juce::NormalisableRange<float> (0.0f, 20.0f, 0.01f), 5.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("ms")));
+            numberAttributes ("ms")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { coreID, 1 }, "Core",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), 0.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterBool> (
             juce::ParameterID { nullCoreID, 1 }, "Null Core", false));
@@ -232,12 +254,12 @@ namespace dnaorbit::params
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { mixID, 1 }, "Mix",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), 35.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { outputID, 1 }, "Output",
             juce::NormalisableRange<float> (-12.0f, 6.0f, 0.01f), 0.0f,
-            juce::AudioParameterFloatAttributes().withLabel ("dB")));
+            numberAttributes ("dB")));
 
         // Level-matches the Wet signal to Dry so moving Mix does not change the
         // perceived loudness. Defaults to on; can be switched off to get the
@@ -254,7 +276,7 @@ namespace dnaorbit::params
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { stereoPreserveID, 1 }, "Stereo Preserve",
             juce::NormalisableRange<float> (0.0f, 100.0f, 0.01f), stereoPreserveDefaultPercent,
-            juce::AudioParameterFloatAttributes().withLabel ("%")));
+            numberAttributes ("%")));
 
         // At the range minimum (20Hz) the crossover is fully bypassed in the
         // DSP (see HelixEngine::process()), not merely a near-zero split -
@@ -269,7 +291,7 @@ namespace dnaorbit::params
                 {
                     if (hz <= bassAnchorMinHz + 0.05f)
                         return juce::String ("Off");
-                    return juce::String ((int) std::round (hz)) + juce::String (juce::CharPointer_UTF8 ("Hz"));
+                    return formatNumber (hz, hz < 100.0f ? 1 : 0) + " Hz";
                 })
                 .withValueFromStringFunction ([] (const juce::String& text)
                 {
@@ -304,20 +326,17 @@ namespace dnaorbit::params
         paramList.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { startPhaseID, 1 }, "Start Phase",
             juce::NormalisableRange<float> (0.0f, 360.0f, 0.01f), 0.0f,
-            juce::AudioParameterFloatAttributes().withLabel (juce::String (juce::CharPointer_UTF8 ("°")))));
+            numberAttributes (juce::String (juce::CharPointer_UTF8 ("°")))));
 
         paramList.push_back (std::make_unique<juce::AudioParameterChoice> (
             juce::ParameterID { directionID, 1 }, "Direction",
             juce::StringArray { "CW", "CCW" }, 0));
 
-        // In-plugin Soft Bypass, independent of the host's own Bypass. Off
-        // (the default) is exactly this engine's normal processing - no
-        // schema bump needed. When on, HelixEngine::process() still runs the
-        // full effect chain every block (so the orbit phase, filters, and
-        // smoothers never freeze - see ADR-008) and crossfades the final
-        // output to the dry input over ~30ms, avoiding both the freeze
-        // problem ADR-001 fixed for host Bypass and any dependency on how
-        // well a given host automates/announces its own Bypass.
+        // Bypass, both the plugin's own button and - through
+        // getBypassParameter() - the host's (ADR-018). When on,
+        // HelixEngine::process() still runs the full effect chain, so the
+        // orbit phase, filters and smoothers never freeze (ADR-008), and
+        // crossfades the output to the dry input over ~30ms.
         paramList.push_back (std::make_unique<juce::AudioParameterBool> (
             juce::ParameterID { softBypassID, 1 }, "Soft Bypass", false));
 

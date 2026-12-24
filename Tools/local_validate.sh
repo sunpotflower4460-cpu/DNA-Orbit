@@ -25,6 +25,10 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 FAILED=0
+
+# A bare "-j" means unlimited with Makefiles, which can exhaust the memory:
+# link-time optimisation and the sanitizers are both hungry.
+JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 STEP=0
 
 step() {
@@ -57,7 +61,7 @@ fi
 # --- 2. Release build + CTest ------------------------------------------------
 step "Release build + full CTest suite"
 if cmake -S . -B build-validate-release -DCMAKE_BUILD_TYPE=Release >/tmp/local_validate_release_configure.log 2>&1 \
-    && cmake --build build-validate-release -j >/tmp/local_validate_release_build.log 2>&1 \
+    && cmake --build build-validate-release -j "$JOBS" >/tmp/local_validate_release_build.log 2>&1 \
     && ctest --test-dir build-validate-release --output-on-failure >/tmp/local_validate_release_ctest.log 2>&1
 then
     echo "OK - see /tmp/local_validate_release_ctest.log for the full test list"
@@ -68,7 +72,7 @@ fi
 # --- 3. ASan+UBSan ------------------------------------------------------------
 step "ASan+UBSan Debug build + full CTest suite"
 if cmake -S . -B build-validate-asan -DCMAKE_BUILD_TYPE=Debug -DDNA_ORBIT_SANITIZERS="address,undefined" >/tmp/local_validate_asan_configure.log 2>&1 \
-    && cmake --build build-validate-asan -j >/tmp/local_validate_asan_build.log 2>&1 \
+    && cmake --build build-validate-asan -j "$JOBS" >/tmp/local_validate_asan_build.log 2>&1 \
     && ctest --test-dir build-validate-asan --output-on-failure >/tmp/local_validate_asan_ctest.log 2>&1
 then
     echo "OK - see /tmp/local_validate_asan_ctest.log for the full test list"
@@ -79,7 +83,7 @@ fi
 # --- 4. Warnings-as-errors (this project's own sources only) -----------------
 step "This project's own sources, rebuilt with -Werror"
 if cmake -S . -B build-validate-werror -DCMAKE_BUILD_TYPE=Release -DDNA_ORBIT_WARNINGS_AS_ERRORS=ON >/tmp/local_validate_werror_configure.log 2>&1 \
-    && cmake --build build-validate-werror --target DNAOrbit DNAOrbitTests -j >/tmp/local_validate_werror_build.log 2>&1
+    && cmake --build build-validate-werror --target DNAOrbit DNAOrbitTests -j "$JOBS" >/tmp/local_validate_werror_build.log 2>&1
 then
     echo "OK"
 else
@@ -93,7 +97,7 @@ if ! command -v clang-tidy >/dev/null 2>&1; then
 else
     # Reuses the Release build's compile_commands.json (CMAKE_EXPORT_COMPILE_COMMANDS
     # is on project-wide), so this must run after step 2.
-    SOURCES="Source/PluginProcessor.cpp Source/PluginEditor.cpp Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp"
+    SOURCES="Source/PluginProcessor.cpp Source/PluginEditor.cpp Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp"
     if clang-tidy -p build-validate-release $SOURCES >/tmp/local_validate_clang_tidy.log 2>&1; then
         if grep -qE "warning:|error:" /tmp/local_validate_clang_tidy.log; then
             fail "clang-tidy found findings (log: /tmp/local_validate_clang_tidy.log)"

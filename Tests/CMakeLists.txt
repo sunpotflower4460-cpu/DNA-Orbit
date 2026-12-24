@@ -21,6 +21,8 @@ add_executable(DNAOrbitTests
     MonoPreviewTests.cpp
     UndoRedoTests.cpp
     PresetIntensityTests.cpp
+    EngineQualityTests.cpp
+    ProcessorBehaviourTests.cpp
 )
 
 target_include_directories(DNAOrbitTests PRIVATE ${CMAKE_SOURCE_DIR}/Source)
@@ -37,6 +39,7 @@ if (DNA_ORBIT_WARNINGS_AS_ERRORS AND NOT MSVC)
         BassAnchorTests.cpp CharacterTests.cpp HostPhaseLockTests.cpp
         SoftBypassTests.cpp TailLengthTests.cpp MonoPreviewTests.cpp
         UndoRedoTests.cpp PresetIntensityTests.cpp
+        EngineQualityTests.cpp ProcessorBehaviourTests.cpp
         PROPERTIES COMPILE_OPTIONS "-Werror")
 endif()
 

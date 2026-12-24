@@ -24,6 +24,15 @@ namespace dnaorbit::dsp
         softBypassSmoothed.reset (sampleRate, softBypassSeconds);
         monoPreviewSmoothed.reset (sampleRate, softBypassSeconds);
 
+        // Character and Twist-like changes move a delay tap, so they get the
+        // slower ramp: 6ms of travel in 50ms would be a 12% pitch bend.
+        const double characterSeconds = 0.12;
+        backAttenSmoothed.reset (sampleRate, characterSeconds);
+        backCutoffSmoothed.reset (sampleRate, characterSeconds);
+        backDelaySmoothed.reset (sampleRate, characterSeconds);
+        bassAnchorHzSmoothed.reset (sampleRate, smoothParamSeconds);
+        bassAmountSmoothed.reset (sampleRate, smoothParamSeconds);
+
         lowPassA.prepare (sampleRate);
         lowPassB.prepare (sampleRate);
 
@@ -34,20 +43,18 @@ namespace dnaorbit::dsp
         // twist (20ms) + margin. 60ms budgeted comfortably covers the 34ms
         // actually needed.
         const auto maxDelaySamples = (int) std::ceil (0.06 * sampleRate) + 16;
-        delayA.setMaximumDelayInSamples (maxDelaySamples);
-        delayB.setMaximumDelayInSamples (maxDelaySamples);
-        maxDelaySamplesStored = (float) maxDelaySamples;
-
-        juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maximumBlockSize, 1 };
-        delayA.prepare (spec);
-        delayB.prepare (spec);
+        delayA.prepare (maxDelaySamples);
+        delayB.prepare (maxDelaySamples);
+        juce::ignoreUnused (maximumBlockSize); // nothing here is sized by the block
 
         resyncSamplesTotal = juce::jmax (1, (int) std::round (resyncDurationSeconds * sampleRate));
 
         // Standard EMA envelope-follower coefficient: state moves toward the
-        // instantaneous value by a fraction (1 - coefficient) each sample, so
+        // interval's mean by a fraction (1 - coefficient) each interval, so
         // it reaches ~63% of a step change after correlationTimeConstantSeconds.
-        corrCoefficient = (float) std::exp (-1.0 / (correlationTimeConstantSeconds * sampleRate));
+        corrCoefficient = (float) std::exp (-(double) controlInterval / (correlationTimeConstantSeconds * sampleRate));
+        hostLockDecay = std::exp (-(double) controlInterval / (hostLockTimeConstantSeconds * sampleRate));
+        ghostTotal = juce::jmax (1, (int) std::round (jumpCrossfadeSeconds * sampleRate));
 
         isPrepared = true;
         reset();
@@ -62,6 +69,14 @@ namespace dnaorbit::dsp
         resyncStartError = 0.0;
         resyncSamplesRemaining = 0;
         wasHostPlaying = false;
+        hostLockActive = false;
+        hostTheta = 0.0;
+        hostIncrement = 0.0;
+        intervalStepA = 0.0;
+        intervalStepPhi = 0.0;
+        samplesLeftInInterval = 0;
+        ghostRemaining = 0;
+        controlsPrimed = false;
 
         lowPassA.reset();
         lowPassB.reset();
@@ -83,6 +98,9 @@ namespace dnaorbit::dsp
         stereoPreserveSmoothed.setCurrentAndTargetValue (stereoPreserveSmoothed.getCurrentValue());
         softBypassSmoothed.setCurrentAndTargetValue (softBypassSmoothed.getCurrentValue());
         monoPreviewSmoothed.setCurrentAndTargetValue (monoPreviewSmoothed.getCurrentValue());
+        for (auto* smoother : { &backAttenSmoothed, &backCutoffSmoothed, &backDelaySmoothed,
+                                &bassAnchorHzSmoothed, &bassAmountSmoothed })
+            smoother->setCurrentAndTargetValue (smoother->getCurrentValue());
 
         uiThetaA.store (0.0f, std::memory_order_relaxed);
         uiThetaB.store ((float) orbitmath::pi, std::memory_order_relaxed);
@@ -97,6 +115,12 @@ namespace dnaorbit::dsp
         corrDryPowState = 0.0f;
         corrWetPowState = 0.0f;
         corrCrossState = 0.0f;
+        sumDry = sumWet = sumCross = 0.0;
+        numAccumulated = 0;
+
+        meterLL = meterRR = meterLR = 0.0;
+        uiPeakL.store (0.0f, std::memory_order_relaxed);
+        uiPeakR.store (0.0f, std::memory_order_relaxed);
     }
 
     namespace
@@ -113,6 +137,17 @@ namespace dnaorbit::dsp
         {
             return std::isfinite (value) ? value : fallback;
         }
+
+        /**
+         * Silences non-finite samples, and finite but absurd ones (beyond
+         * +120 dBFS): squaring those overflows the running power estimates to
+         * infinity, which they could never decay back from. Written so that a
+         * NaN fails the comparison.
+         */
+        inline float sanitizeSample (float value) noexcept
+        {
+            return std::abs (value) <= 1.0e6f ? value : 0.0f;
+        }
     }
 
     void HelixEngine::setParameters (const Parameters& p) noexcept
@@ -127,7 +162,10 @@ namespace dnaorbit::dsp
 
     void HelixEngine::applyParameters (const Parameters& p, bool snapImmediately) noexcept
     {
-        const float rateHz     = sanitizeParam (p.rateHz, 0.12f);
+        // Signed: Direction reverses the orbit itself, in every phase mode,
+        // and smoothing the signed value decelerates through zero on a flip.
+        const float rateHz     = std::clamp (sanitizeParam (p.rateHz, 0.12f), 0.0f, 100.0f)
+                               * (p.clockwise ? 1.0f : -1.0f);
         const float radius01   = sanitizeParam (p.radius01, 0.8f);
         const float depth01    = sanitizeParam (p.depth01, 0.55f);
         const float symmetry01 = sanitizeParam (p.symmetry01, 1.0f);
@@ -138,50 +176,46 @@ namespace dnaorbit::dsp
         const float stereoPreserve01 = std::clamp (sanitizeParam (p.stereoPreserve01, 0.0f), 0.0f, 1.0f);
         const float bassAnchorHz = std::clamp (sanitizeParam (p.bassAnchorHz, 20.0f), 20.0f, 500.0f);
 
-        // At most once per block, not per-sample - see the member comment in
-        // HelixEngine.h. The early-return-if-unchanged guard inside
-        // setCrossoverHz() means an unautomated Bass Anchor costs nothing
-        // extra here beyond a float comparison.
-        bassAnchorBypassed = bassAnchorHz <= 20.0f + 1.0e-3f;
-        if (! bassAnchorBypassed)
+        // Bass Anchor. At the range minimum ("Off") the amount fades to zero
+        // and the splitter is then skipped altogether, so that state is
+        // exactly - not approximately - the plugin without Bass Anchor.
+        const bool bassEngaged = bassAnchorHz > 20.0f + 1.0e-3f;
+        if (bassEngaged)
         {
-            bassAnchorL.setCrossoverHz (bassAnchorHz);
-            bassAnchorR.setCrossoverHz (bassAnchorHz);
+            if (snapImmediately || (! bassActive && bassAmountSmoothed.getTargetValue() <= 0.0f))
+            {
+                // Waking up from Off: start at the requested frequency with
+                // clean filter state; the amount's fade hides the settling.
+                bassAnchorHzSmoothed.setCurrentAndTargetValue (bassAnchorHz);
+                bassAnchorL.reset();
+                bassAnchorR.reset();
+            }
+            else
+            {
+                bassAnchorHzSmoothed.setTargetValue (bassAnchorHz);
+            }
         }
 
-        // Character: also applied at most once per block, not per-sample -
-        // see the member comment in HelixEngine.h. Natural reproduces the
-        // exact fixed constants this engine always used, by design.
+        // Character. Natural reproduces the exact fixed constants this engine
+        // always used, by design.
+        float backAttenDb = 4.0f, backCutoffHz = 5000.0f, backDelayMs = 8.0f;
         switch (juce::jlimit (0, 2, p.character))
         {
-            case 1: // Vivid
-                maxBackAttenDb = 5.0f;
-                backCutoffHz   = 4000.0f;
-                maxBackDelayMs = 10.0f;
-                break;
-            case 2: // Deep
-                maxBackAttenDb = 6.5f;
-                backCutoffHz   = 3000.0f;
-                maxBackDelayMs = 14.0f;
-                break;
-            default: // Natural
-                maxBackAttenDb = 4.0f;
-                backCutoffHz   = 5000.0f;
-                maxBackDelayMs = 8.0f;
-                break;
+            case 1:  backAttenDb = 5.0f; backCutoffHz = 4000.0f; backDelayMs = 10.0f; break; // Vivid
+            case 2:  backAttenDb = 6.5f; backCutoffHz = 3000.0f; backDelayMs = 14.0f; break; // Deep
+            default: break;                                                                  // Natural
         }
 
-        // Host Phase Lock: also read once per block - see the member
-        // comment in HelixEngine.h.
+        // Host transport, read once per block.
         currentPhaseMode = juce::jlimit (0, 2, p.phaseMode);
         currentStartPhaseDeg = std::isfinite (p.startPhaseDeg) ? p.startPhaseDeg : 0.0f;
         currentClockwise = p.clockwise;
         currentHostCycleBeats = std::isfinite (p.hostCycleBeats) && p.hostCycleBeats > 0.0
                                ? p.hostCycleBeats : 4.0;
         currentHostPpqPosition = std::isfinite (p.hostPpqPosition) ? p.hostPpqPosition : 0.0;
+        currentHostBeatsPerSecond = std::isfinite (p.hostBeatsPerSecond) ? p.hostBeatsPerSecond : 0.0;
+        currentHostHasPpq = p.hostHasPpq && std::isfinite (p.hostPpqPosition);
         currentHostIsPlaying = p.hostIsPlaying;
-
-        nullCoreTarget = p.nullCore;
 
         const float autoGainAmount = p.autoGain ? 1.0f : 0.0f;
         const float nullCoreAmount = p.nullCore ? 1.0f : 0.0f;
@@ -209,6 +243,11 @@ namespace dnaorbit::dsp
             stereoPreserveSmoothed.setCurrentAndTargetValue (stereoPreserve01);
             softBypassSmoothed.setCurrentAndTargetValue (softBypassAmount);
             monoPreviewSmoothed.setCurrentAndTargetValue (monoPreviewAmount);
+            backAttenSmoothed.setCurrentAndTargetValue (backAttenDb);
+            backCutoffSmoothed.setCurrentAndTargetValue (backCutoffHz);
+            backDelaySmoothed.setCurrentAndTargetValue (backDelayMs);
+            bassAmountSmoothed.setCurrentAndTargetValue (bassEngaged ? 1.0f : 0.0f);
+            controlsPrimed = false;
         }
         else
         {
@@ -225,457 +264,529 @@ namespace dnaorbit::dsp
             stereoPreserveSmoothed.setTargetValue (stereoPreserve01);
             softBypassSmoothed.setTargetValue (softBypassAmount);
             monoPreviewSmoothed.setTargetValue (monoPreviewAmount);
+            backAttenSmoothed.setTargetValue (backAttenDb);
+            backCutoffSmoothed.setTargetValue (backCutoffHz);
+            backDelaySmoothed.setTargetValue (backDelayMs);
+            bassAmountSmoothed.setTargetValue (bassEngaged ? 1.0f : 0.0f);
         }
 
         uiNullCoreOn.store (p.nullCore, std::memory_order_relaxed);
     }
 
-    void HelixEngine::process (juce::AudioBuffer<float>& buffer, int numInputChannels) noexcept
+    void HelixEngine::readSmoothers (int samplesToAdvance) noexcept
     {
-        // A host that violates the prepare-before-process contract would
-        // otherwise hit the delay lines' zero-channel internal buffer - see the
-        // comment on process() in the header. Leaving the buffer untouched
-        // here behaves like a pass-through, which is a safe fallback for a
-        // situation that should never occur in the first place.
-        if (! isPrepared)
+        geometry.radius       = radiusSmoothed.skip (samplesToAdvance);
+        geometry.depth        = depthSmoothed.skip (samplesToAdvance);
+        geometry.symmetry     = symmetrySmoothed.skip (samplesToAdvance);
+        geometry.twistMs      = twistSmoothed.skip (samplesToAdvance);
+        geometry.core         = coreSmoothed.skip (samplesToAdvance);
+        geometry.mix          = mixSmoothed.skip (samplesToAdvance);
+        geometry.output       = outputGainSmoothed.skip (samplesToAdvance);
+        geometry.nullCore     = nullCoreMixSmoothed.skip (samplesToAdvance);
+        geometry.autoGain     = autoGainAmountSmoothed.skip (samplesToAdvance);
+        geometry.preserve     = stereoPreserveSmoothed.skip (samplesToAdvance);
+        geometry.bypass       = softBypassSmoothed.skip (samplesToAdvance);
+        geometry.mono         = monoPreviewSmoothed.skip (samplesToAdvance);
+        geometry.bass         = bassAmountSmoothed.skip (samplesToAdvance);
+        geometry.backAttenDb  = backAttenSmoothed.skip (samplesToAdvance);
+        geometry.backCutoffHz = backCutoffSmoothed.skip (samplesToAdvance);
+        geometry.backDelayMs  = backDelaySmoothed.skip (samplesToAdvance);
+        rateHzSmoothed.skip (samplesToAdvance);
+
+        const float bassHz = bassAnchorHzSmoothed.skip (samplesToAdvance);
+        if (geometry.bass > 0.0f)
+        {
+            bassAnchorL.setCrossoverHz (bassHz);
+            bassAnchorR.setCrossoverHz (bassHz);
+        }
+    }
+
+    HelixEngine::ControlFrame HelixEngine::computeControls() const noexcept
+    {
+        ControlFrame c {};
+        const auto& g = geometry;
+
+        // --- Strand positions: depth cues and pan ---------------------------------
+        const auto backA = (float) orbitmath::backAmount (thetaA) * g.depth;
+        const auto backB = (float) orbitmath::backAmount (thetaB) * g.depth;
+
+        c[backGainA] = dbToGain (-g.backAttenDb * backA);
+        c[backGainB] = dbToGain (-g.backAttenDb * backB);
+        c[coefficientA] = lowPassA.coefficientFor (frontCutoffHz + (g.backCutoffHz - frontCutoffHz) * backA);
+        c[coefficientB] = lowPassB.coefficientFor (frontCutoffHz + (g.backCutoffHz - frontCutoffHz) * backB);
+
+        const float delayMsA = g.backDelayMs * backA;
+        const float delayMsB = g.backDelayMs * backB + g.twistMs;
+        const float samplesPerMs = 0.001f * (float) sampleRate;
+        c[delaySamplesA] = delayMsA * samplesPerMs;
+        c[delaySamplesB] = delayMsB * samplesPerMs;
+
+        const auto panA = orbitmath::equalPowerPan ((double) g.radius * std::sin (thetaA));
+        const auto panB = orbitmath::equalPowerPan ((double) g.radius * std::sin (thetaB));
+
+        // --- Wet level matching ---------------------------------------------------
+        // Deterministic (not signal-following, so it cannot pump): predict the
+        // orbit's gain purely from the current geometry and cancel it, so
+        // moving Mix does not change the perceived loudness.
+        //
+        // Each channel carries three copies of the same source at different
+        // delays: strand A (delayed dA), strand B (delayed dB) and the Core
+        // signal (undelayed). Copies at a similar delay add in AMPLITUDE;
+        // once their delays differ by more than a few ms they add in POWER.
+        // So sum the powers plus the pairwise cross terms, each weighted by a
+        // coherence factor from that pair's delay difference:
+        //
+        //   P = SUM(gi^2) + 2 * SUM over i<j of gi*gj*coherence(|di - dj|)
+        //
+        // Getting the Core cross terms right matters: Core is undelayed, so it
+        // sums coherently with whichever strand is currently near zero delay.
+        const auto coherence = [] (float deltaMs) { return std::exp (-std::abs (deltaMs) / 4.0f); };
+        const float cAB = coherence (delayMsA - delayMsB);
+        const float cAC = coherence (delayMsA);
+        const float cBC = coherence (delayMsB);
+
+        const auto channelPower = [&] (double panGainA, double panGainB)
+        {
+            const float a = strandGain * c[backGainA] * (float) panGainA;
+            const float b = strandGain * c[backGainB] * (float) panGainB;
+            return a * a + b * b + g.core * g.core
+                 + 2.0f * (a * b * cAB + a * g.core * cAC + b * g.core * cBC);
+        };
+
+        // Reference: a coherent unit input has dry power 1^2 + 1^2 = 2 across the pair.
+        const float wetPower = channelPower (panA.left, panB.left) + channelPower (panA.right, panB.right);
+        const float makeupTarget = wetPower > 1.0e-9f
+                                 ? std::clamp (std::sqrt (2.0f / wetPower), 1.0f / maxWetMakeupGain, maxWetMakeupGain)
+                                 : 1.0f;
+        const float makeup = 1.0f + (makeupTarget - 1.0f) * g.autoGain;
+
+        // The makeup applies to the orbit (strands + Core) and to nothing
+        // else, because the orbit is what the prediction above describes. The
+        // Stereo Preserve bed and the Bass Anchor low band are undelayed,
+        // unpanned copies already sitting at unity gain relative to Dry;
+        // scaling them too - as this once did - boosted the anchored bass by
+        // up to 6 dB. See ADR-016. NULL CORE is deliberately NOT compensated:
+        // it is meant to be able to almost vanish in mono.
+        c[strandAToL] = (float) panA.left  * strandGain * makeup;
+        c[strandAToR] = (float) panA.right * strandGain * makeup;
+        c[strandBToL] = (float) panB.left  * strandGain * makeup;
+        c[strandBToR] = (float) panB.right * strandGain * makeup;
+        c[coreGain]   = g.core * makeup;
+        c[bedGain]    = g.preserve;
+        c[bassAmount] = g.bass;
+        c[nullCoreControl] = g.nullCore;
+
+        // --- Correlation-aware Mix Law ---------------------------------------------
+        // The equal-power Dry/Wet law is calibrated for UNCORRELATED Dry/Wet:
+        // gD^2 + gW^2 == 1 always. When Dry and Wet are correlated (e.g. high
+        // Core, low Radius/Depth) they add partially in amplitude instead,
+        // audible as a loudness bump around Mix 50%. Slowly tracking that
+        // correlation and cancelling exactly the resulting power error removes
+        // the bump. At Mix 0% or 100% one gain is 0, so the correction is
+        // exactly a no-op there whatever rho is - which keeps "Mix 0% == Dry"
+        // and the NULL CORE / mono-cancellation invariants exact.
+        const float corrDenom = std::sqrt (std::max (corrDryPowState * corrWetPowState, 0.0f));
+        // Undefined when either side is silent: 0 (uncorrelated) reduces
+        // predictedPower to 1, i.e. the plain equal-power law.
+        const float rho = corrDenom > 1.0e-9f ? std::clamp (corrCrossState / corrDenom, -1.0f, 1.0f) : 0.0f;
+
+        const auto dryWet = equalPowerMix (g.mix);
+        const float predictedPower = dryWet.dry * dryWet.dry + dryWet.wet * dryWet.wet
+                                   + 2.0f * rho * dryWet.dry * dryWet.wet;
+        const float maxMixLawGain = dbToGain (maxMixLawCorrectionDb);
+        const float normalizer = predictedPower > 1.0e-9f
+                               ? std::clamp (1.0f / std::sqrt (predictedPower), 1.0f / maxMixLawGain, maxMixLawGain)
+                               : 1.0f;
+        // Gated by the same Auto Gain toggle as the makeup above - one "keep
+        // loudness consistent" switch from the user's perspective.
+        const float mixGain = (1.0f + (normalizer - 1.0f) * g.autoGain) * g.output;
+
+        c[dryGain] = dryWet.dry * mixGain;
+        c[wetGain] = dryWet.wet * mixGain;
+        c[bypassAmount] = g.bypass;
+        c[monoAmount]   = g.mono;
+        return c;
+    }
+
+    void HelixEngine::updateMixLawEstimate() noexcept
+    {
+        if (numAccumulated == 0)
             return;
 
-        const int numSamples = buffer.getNumSamples();
-        auto* outL = buffer.getWritePointer (0);
-        auto* outR = buffer.getWritePointer (1);
-        const bool stereoIn = numInputChannels >= 2;
-        const float* inL = buffer.getReadPointer (0);
-        const float* inR = stereoIn ? buffer.getReadPointer (1) : nullptr;
-
-        // Block accumulators for the UI meters (computed on the output).
-        double sumLL = 0.0, sumRR = 0.0, sumLR = 0.0;
-
-        // --- Host Phase Lock / Retrigger: block-level (control-rate) phase work ---
-        // Both only ever touch thetaA; thetaB (when Symmetry-locked) already
-        // follows thetaA + pi every sample via the existing lock logic below,
-        // so neither mode needs to touch thetaB separately.
-        double hostLockCorrectionPerSample = 0.0;
-
-        if (currentPhaseMode == 1) // Retrigger
+        const float coefficient = numAccumulated == controlInterval
+                                ? corrCoefficient
+                                : std::pow (corrCoefficient, (float) numAccumulated / (float) controlInterval);
+        const double invN = 1.0 / (double) numAccumulated;
+        const auto follow = [&] (float& state, double sum)
         {
-            if (currentHostIsPlaying && ! wasHostPlaying)
-            {
-                const double startRad = (currentClockwise ? 1.0 : -1.0)
-                                       * (double) currentStartPhaseDeg * orbitmath::pi / 180.0;
-                thetaA = orbitmath::wrapTwoPi (startRad);
-                thetaB = orbitmath::wrapTwoPi (thetaA + orbitmath::pi);
-                symmetryLocked = true;
-                resyncSamplesRemaining = 0;
-            }
+            const float mean = (float) (sum * invN);
+            state = mean + coefficient * (state - mean);
+        };
+
+        follow (corrDryPowState, sumDry);
+        follow (corrWetPowState, sumWet);
+        follow (corrCrossState,  sumCross);
+        sumDry = sumWet = sumCross = 0.0;
+        numAccumulated = 0;
+    }
+
+    void HelixEngine::jumpOrbitTo (double newThetaA) noexcept
+    {
+        const double delta = orbitmath::shortestAngleDelta (thetaA, newThetaA);
+
+        thetaA = orbitmath::wrapTwoPi (newThetaA);
+        phaseAccumA = std::fmod (phaseAccumA + delta, phaseModulus);
+        thetaB = orbitmath::wrapTwoPi (symmetryLocked ? thetaA + orbitmath::pi : thetaB + delta);
+
+        // Any interval in progress was heading for the old position.
+        samplesLeftInInterval = 0;
+        intervalStepA = 0.0;
+        intervalStepPhi = 0.0;
+
+        // With nothing audible in flight - the usual case when a transport
+        // starts - there is nothing to click, so switch hard. That makes the
+        // very first sample of a bounce independent of where the orbit
+        // happened to be idling beforehand.
+        const bool audible = controlsPrimed && corrWetPowState > 1.0e-9f && std::abs (delta) > 1.0e-6;
+        if (! audible)
+        {
+            controlsPrimed = false;
+            ghostRemaining = 0;
+            return;
         }
-        else if (currentPhaseMode == 2 && currentHostIsPlaying) // Host Lock
+
+        ghost = current;
+        ghostRemaining = ghostTotal;
+
+        // Only the orbit's own controls jump (under the ghost's crossfade);
+        // everything else, e.g. a Mix ramp, carries on from where it is.
+        const auto fresh = computeControls();
+        std::copy (fresh.begin(), fresh.begin() + (int) coreGain, current.begin());
+    }
+
+    void HelixEngine::beginBlockTransport() noexcept
+    {
+        const bool playbackStarted = currentHostIsPlaying && ! wasHostPlaying;
+        wasHostPlaying = currentHostIsPlaying;
+        hostLockActive = currentPhaseMode == 2 && currentHostIsPlaying && currentHostHasPpq;
+
+        const double direction = currentClockwise ? 1.0 : -1.0;
+
+        if (currentPhaseMode == 1 && playbackStarted) // Retrigger
+        {
+            symmetryLocked = true;
+            resyncSamplesRemaining = 0;
+            jumpOrbitTo (direction * (double) currentStartPhaseDeg * orbitmath::pi / 180.0);
+        }
+        else if (hostLockActive)
         {
             // phase = 2*pi * fract(direction * (ppq - startPhaseBeats) / cycleBeats)
-            // - the spec's formula, computed once per block from the host's
-            // PPQ position. Rather than snapping thetaA to this target (which
-            // would click on every ordinary rounding/reporting jitter) or
-            // maintaining a separate stateful resync ramp, add a small extra
-            // angular velocity proportional to the current error - a simple
-            // proportional controller that converges within the spec's
-            // 20-50ms window (hostLockCorrectionTimeConstantSeconds) for both
-            // ordinary per-block drift and genuine transport jumps (loops,
-            // scrubbing) alike, and is stable by construction (first-order,
-            // no overshoot) since it always pulls toward the freshly
-            // recomputed target rather than an aging one.
             const double phaseOffsetBeats = ((double) currentStartPhaseDeg / 360.0) * currentHostCycleBeats;
-            const double directionSign = currentClockwise ? 1.0 : -1.0;
-            double fraction = std::fmod (directionSign * (currentHostPpqPosition - phaseOffsetBeats)
-                                          / currentHostCycleBeats, 1.0);
-            if (fraction < 0.0)
-                fraction += 1.0;
-            const double targetTheta = fraction * orbitmath::twoPi;
-            const double error = orbitmath::shortestAngleDelta (thetaA, targetTheta);
-            hostLockCorrectionPerSample = error / (hostLockCorrectionTimeConstantSeconds * sampleRate);
+            const double cycles = direction * (currentHostPpqPosition - phaseOffsetBeats) / currentHostCycleBeats;
+            const double blockStartTheta = orbitmath::wrapTwoPi ((cycles - std::floor (cycles)) * orbitmath::twoPi);
+
+            hostIncrement = currentHostBeatsPerSecond > 0.0
+                          ? orbitmath::angularIncrement (direction * currentHostBeatsPerSecond / currentHostCycleBeats, sampleRate)
+                          : orbitmath::angularIncrement ((double) rateHzSmoothed.getCurrentValue(), sampleRate);
+
+            // thetaA describes the end of the interval in progress, which may
+            // reach into this block, so compare like with like.
+            hostTheta = blockStartTheta + hostIncrement * (double) samplesLeftInInterval;
+            const double error = std::abs (orbitmath::shortestAngleDelta (thetaA, hostTheta));
+
+            if (playbackStarted || (error > jumpThreshold && ghostRemaining == 0))
+            {
+                jumpOrbitTo (blockStartTheta);
+                hostTheta = blockStartTheta;
+            }
+        }
+    }
+
+    void HelixEngine::advanceStrandB (double orbitStep, double sharedStep) noexcept
+    {
+        // orbitStep is scaled by B's own rate; sharedStep (Host Lock's
+        // correction) moves both strands alike, so it never disturbs their
+        // relative phase.
+        if (geometry.symmetry < (float) symmetryLockThreshold)
+        {
+            symmetryLocked = false;
+            resyncSamplesRemaining = 0; // force a fresh error capture next time we relock
+            const double diff = orbitmath::rateDifferenceFactor ((double) geometry.symmetry, maxRateDifference);
+            thetaB = orbitmath::wrapTwoPi (thetaB + orbitStep * (1.0 + diff) + sharedStep);
+            return;
         }
 
-        wasHostPlaying = currentHostIsPlaying;
+        const double desired = orbitmath::wrapTwoPi (thetaA + orbitmath::pi);
+
+        if (! symmetryLocked)
+        {
+            // Just transitioned from drifting to locked: capture the current
+            // error once and ramp it to zero linearly over a fixed, bounded
+            // duration, so the resync reliably completes within the target
+            // window instead of trailing off exponentially forever.
+            if (resyncSamplesRemaining <= 0)
+            {
+                resyncStartError = orbitmath::shortestAngleDelta (thetaB + orbitStep + sharedStep, desired);
+                resyncSamplesRemaining = resyncSamplesTotal;
+            }
+
+            resyncSamplesRemaining -= controlInterval;
+            if (resyncSamplesRemaining > 0)
+            {
+                const double fraction = (double) resyncSamplesRemaining / (double) resyncSamplesTotal;
+                thetaB = orbitmath::wrapTwoPi (desired - resyncStartError * fraction);
+                return;
+            }
+
+            symmetryLocked = true;
+        }
+
+        thetaB = desired;
+    }
+
+    void HelixEngine::beginControlInterval() noexcept
+    {
+        updateMixLawEstimate();
+
+        if (! controlsPrimed)
+        {
+            readSmoothers (0);
+            current = computeControls();
+            controlsPrimed = true;
+        }
+
+        readSmoothers (controlInterval);
+
+        // --- Orbit angles at the end of this interval ------------------------------
+        double orbitStep, correction = 0.0;
+        if (hostLockActive)
+        {
+            // Follow the host's own tempo inside the block, and let any
+            // remaining error decay with a fixed time constant. Being the
+            // exact solution of that decay it cannot overshoot, whatever the
+            // host's block size.
+            orbitStep = hostIncrement * (double) controlInterval;
+            correction = orbitmath::shortestAngleDelta (thetaA, hostTheta) * (1.0 - hostLockDecay);
+            hostTheta += orbitStep;
+        }
+        else
+        {
+            orbitStep = orbitmath::angularIncrement ((double) rateHzSmoothed.getCurrentValue(), sampleRate)
+                      * (double) controlInterval;
+        }
+
+        const double phiBefore = thetaB - thetaA;
+        thetaA = orbitmath::wrapTwoPi (thetaA + orbitStep + correction);
+        phaseAccumA = std::fmod (phaseAccumA + orbitStep + correction, phaseModulus);
+        advanceStrandB (orbitStep, correction);
+
+        intervalStepA = orbitStep + correction;
+        intervalStepPhi = orbitmath::shortestAngleDelta (phiBefore, thetaB - thetaA);
+
+        // --- Interpolation targets ---------------------------------------------------
+        target = computeControls();
+        for (std::size_t i = 0; i < target.size(); ++i)
+            step[i] = (target[i] - current[i]) * (1.0f / (float) controlInterval);
+
+        bassActive = current[bassAmount] > 0.0f || target[bassAmount] > 0.0f;
+        samplesLeftInInterval = controlInterval;
+    }
+
+    void HelixEngine::renderSpan (float* outL, float* outR, bool stereoIn, int numSamples) noexcept
+    {
+        auto c = current;
 
         for (int n = 0; n < numSamples; ++n)
         {
-            const float radius   = radiusSmoothed.getNextValue();
-            const float depth    = depthSmoothed.getNextValue();
-            const float symmetry = symmetrySmoothed.getNextValue();
-            const float twistMs  = twistSmoothed.getNextValue();
-            const float core     = coreSmoothed.getNextValue();
-            const float mix      = mixSmoothed.getNextValue();
-            const float outGain  = outputGainSmoothed.getNextValue();
-            const float nullCoreAmount = nullCoreMixSmoothed.getNextValue();
-            const float rateHz   = rateHzSmoothed.getNextValue();
-            const float autoGainAmount = autoGainAmountSmoothed.getNextValue();
-            const float stereoPreserve = stereoPreserveSmoothed.getNextValue();
-            const float softBypassAmt = softBypassSmoothed.getNextValue();
-            const float monoPreviewAmt = monoPreviewSmoothed.getNextValue();
+            for (std::size_t i = 0; i < c.size(); ++i)
+                c[i] += step[i];
 
-            // Sanitized at the single point audio enters the engine: the two
-            // one-pole filters below are recursive (state depends on the
-            // previous sample), so a single non-finite input sample - a bad
-            // upstream plugin, a glitching host - would otherwise latch their
-            // state to NaN forever, with nothing downstream ever able to clear
-            // it. Substituting silence here keeps every later stage finite by
-            // induction, since reset() guarantees the filter/delay state
-            // starts finite and every operation on finite, bounded values
-            // (sin/cos/exp/clamp) stays finite.
-            const float sampleInL = std::isfinite (inL[n]) ? inL[n] : 0.0f;
-            const float sampleInR = stereoIn ? (std::isfinite (inR[n]) ? inR[n] : 0.0f) : sampleInL;
-            const float dryL = sampleInL;
-            const float dryR = sampleInR;
+            // Sanitized at the single point audio enters the engine: the
+            // filters below are recursive, so a single non-finite input sample
+            // would otherwise latch their state to NaN forever.
+            const float dryL = sanitizeSample (outL[n]);
+            const float dryR = stereoIn ? sanitizeSample (outR[n]) : dryL;
 
-            // --- Bass Anchor: split into a low band (direct, non-orbiting) --------
-            // and a high band (feeds the orbit machinery below). Bypassed
-            // entirely at bassAnchorBypassed (the 20Hz/"Off" state), so the
-            // high band is then simply the raw input - this identity is what
-            // makes 20Hz reproduce schema-2-and-earlier's sound exactly.
+            // --- Bass Anchor: low band bypasses the orbit, high band feeds it -----
             float lowL = 0.0f, lowR = 0.0f;
-            float orbitInL = sampleInL, orbitInR = sampleInR;
-            if (! bassAnchorBypassed)
+            if (bassActive)
             {
-                const auto lhL = bassAnchorL.processSample (sampleInL);
-                const auto lhR = bassAnchorR.processSample (sampleInR);
-                lowL = lhL.low;
-                lowR = lhR.low;
-                orbitInL = lhL.high;
-                orbitInR = lhR.high;
+                lowL = bassAnchorL.processSample (dryL).low * c[bassAmount];
+                lowR = bassAnchorR.processSample (dryR).low * c[bassAmount];
             }
+            const float orbitInL = dryL - lowL;
+            const float orbitInR = dryR - lowR;
 
             // --- Stereo Preserve: Mid orbit + a separate Side "bed" -------------
-            // Both strands and Core are fed from Mid ONLY, always - never from
-            // L/R directly - so the orbit's energy is always exactly balanced
-            // between Strand A and Strand B, whatever the input's L/R balance
-            // is. (An earlier version fed sourceA = M + p*S, sourceB = M - p*S
-            // directly: geometrically antipodal, but for an asymmetric input
-            // such as L-only, Strand A could carry far more energy than
-            // Strand B, so the *perceptual* centre drifted toward Strand A
-            // even though the two strands' *positions* stayed exactly
-            // opposite. See ADR-004 for the measurements that led here.)
-            // The input's Side content is instead added back as a separate,
-            // non-orbiting bed at amount stereoPreserve, restoring width and
-            // fixing anti-phase collapse-to-silence without coupling either
-            // strand's loudness to the input's L/R balance.
-            //
-            // mid/side of a mono-duplicated input (stereoIn == false) always
-            // gives side == 0, so the bed is silent and mono input is
-            // unaffected by this parameter. At stereoPreserve == 0 the bed
-            // contributes nothing at all, which is exactly the old shared-
-            // mono-downmix Wet source: this is what makes stereoPreserve == 0
-            // reproduce the schema-1 sound (including anti-phase input
-            // collapsing Wet to silence), see Tests/BaselineRegressionTests.cpp.
-            const float mid  = stereoIn ? 0.5f * (orbitInL + orbitInR) : orbitInL;
-            const float side = stereoIn ? 0.5f * (orbitInL - orbitInR) : 0.0f;
-            const float bedL = stereoPreserve * side;
-            const float bedR = -stereoPreserve * side;
+            // Both strands and Core are fed from Mid ONLY, always, so the
+            // orbit's energy is exactly balanced between Strand A and Strand B
+            // whatever the input's L/R balance is. The input's Side comes back
+            // as a separate, non-orbiting bed, restoring width without
+            // coupling either strand's loudness to that balance. See ADR-004.
+            const float mid = 0.5f * (orbitInL + orbitInR);
+            const float bed = 0.5f * (orbitInL - orbitInR) * c[bedGain];
 
-            // --- Orbit angle update -------------------------------------------------
-            const double incA = orbitmath::angularIncrement ((double) rateHz, sampleRate)
-                               + hostLockCorrectionPerSample;
-            thetaA = orbitmath::wrapTwoPi (thetaA + incA);
-            phaseAccumA = std::fmod (phaseAccumA + incA, phaseModulus);
-
-            const bool wantsLocked = symmetry >= (float) symmetryLockThreshold;
-
-            if (wantsLocked)
+            // --- Strands ---------------------------------------------------------
+            float gainA = c[backGainA], gainB = c[backGainB];
+            float poleA = c[coefficientA], poleB = c[coefficientB];
+            float ghostMix = 0.0f;
+            if (ghostRemaining > 0)
             {
-                const double desired = orbitmath::wrapTwoPi (thetaA + orbitmath::pi);
-
-                if (symmetryLocked)
-                {
-                    thetaB = desired;
-                }
-                else
-                {
-                    // Just transitioned from drifting to locked: capture the
-                    // current error once and ramp it to zero linearly over a
-                    // fixed, bounded duration (resyncSamplesTotal), so the
-                    // resync reliably completes within the target window
-                    // instead of trailing off exponentially forever.
-                    if (resyncSamplesRemaining <= 0)
-                    {
-                        resyncStartError = orbitmath::shortestAngleDelta (thetaB, desired);
-                        resyncSamplesRemaining = resyncSamplesTotal;
-                    }
-
-                    // shortestAngleDelta(thetaB, desired) == desired - thetaB (shortest path), so
-                    // thetaB == desired - resyncStartError reproduces the original thetaB at fraction 1.
-                    const double fraction = (double) resyncSamplesRemaining / (double) resyncSamplesTotal;
-                    thetaB = orbitmath::wrapTwoPi (desired - resyncStartError * fraction);
-                    --resyncSamplesRemaining;
-
-                    if (resyncSamplesRemaining <= 0)
-                    {
-                        thetaB = desired;
-                        symmetryLocked = true;
-                    }
-                }
-            }
-            else
-            {
-                symmetryLocked = false;
-                resyncSamplesRemaining = 0; // force a fresh error capture next time we relock
-                const double diff = orbitmath::rateDifferenceFactor ((double) symmetry, maxRateDifference);
-                const double incB = orbitmath::angularIncrement ((double) rateHz * (1.0 + diff), sampleRate);
-                thetaB = orbitmath::wrapTwoPi (thetaB + incB);
+                ghostMix = (float) --ghostRemaining / (float) ghostTotal;
+                gainA += (ghost[backGainA] - gainA) * ghostMix;
+                gainB += (ghost[backGainB] - gainB) * ghostMix;
+                poleA += (ghost[coefficientA] - poleA) * ghostMix;
+                poleB += (ghost[coefficientB] - poleB) * ghostMix;
             }
 
-            // --- Strand A: position, depth cues, pan --------------------------------
-            const double backAmountA = orbitmath::backAmount (thetaA);
-            const float gainDbA = -maxBackAttenDb * (float) backAmountA * depth;
-            const float backGainA = dbToGain (gainDbA);
-            const float cutoffA = frontCutoffHz + (backCutoffHz - frontCutoffHz) * (float) backAmountA * depth;
-            lowPassA.setCutoffHz (cutoffA);
-            const float filteredA = lowPassA.processSample (mid * backGainA);
+            lowPassA.setCoefficient (poleA);
+            lowPassB.setCoefficient (poleB);
+            delayA.push (lowPassA.processSample (mid * gainA));
+            delayB.push (lowPassB.processSample (mid * gainB));
 
-            const float backDelayMsA = maxBackDelayMs * (float) backAmountA * depth;
-            const float delaySamplesA = std::clamp ((backDelayMsA * 0.001f) * (float) sampleRate, 0.0f, maxDelaySamplesStored - 1.0f);
-            delayA.setDelay (delaySamplesA);
-            delayA.pushSample (0, filteredA);
-            const float delayedA = delayA.popSample (0);
+            const float a = delayA.read (c[delaySamplesA]);
+            const float b = delayB.read (c[delaySamplesB]);
+            float wetL = a * c[strandAToL] + b * c[strandBToL];
+            float wetR = a * c[strandAToR] + b * c[strandBToR];
 
-            const double panA = radius * std::sin (thetaA);
-            const auto gainsA = orbitmath::equalPowerPan (panA);
-            const float strandAL = delayedA * (float) gainsA.left * strandGain;
-            const float strandAR = delayedA * (float) gainsA.right * strandGain;
+            if (ghostMix > 0.0f)
+            {
+                const float oldA = delayA.read (ghost[delaySamplesA]);
+                const float oldB = delayB.read (ghost[delaySamplesB]);
+                wetL += (oldA * ghost[strandAToL] + oldB * ghost[strandBToL] - wetL) * ghostMix;
+                wetR += (oldA * ghost[strandAToR] + oldB * ghost[strandBToR] - wetR) * ghostMix;
+            }
 
-            // --- Strand B: position, depth cues, twist decorrelation, pan -----------
-            const double backAmountB = orbitmath::backAmount (thetaB);
-            const float gainDbB = -maxBackAttenDb * (float) backAmountB * depth;
-            const float backGainB = dbToGain (gainDbB);
-            const float cutoffB = frontCutoffHz + (backCutoffHz - frontCutoffHz) * (float) backAmountB * depth;
-            lowPassB.setCutoffHz (cutoffB);
-            const float filteredB = lowPassB.processSample (mid * backGainB);
+            // --- Core, bed, anchored bass, then NULL CORE over the whole Wet ------
+            wetL += mid * c[coreGain] + bed + lowL;
+            wetR += mid * c[coreGain] - bed + lowR;
 
-            const float backDelayMsB = maxBackDelayMs * (float) backAmountB * depth;
-            const float delaySamplesB = std::clamp (((backDelayMsB + twistMs) * 0.001f) * (float) sampleRate, 0.0f, maxDelaySamplesStored - 1.0f);
-            delayB.setDelay (delaySamplesB);
-            delayB.pushSample (0, filteredB);
-            const float delayedB = delayB.popSample (0);
+            const float removedMid = 0.5f * (wetL + wetR) * c[nullCoreControl];
+            wetL -= removedMid;
+            wetR -= removedMid;
 
-            const double panB = radius * std::sin (thetaB);
-            const auto gainsB = orbitmath::equalPowerPan (panB);
-            const float strandBL = delayedB * (float) gainsB.left * strandGain;
-            const float strandBR = delayedB * (float) gainsB.right * strandGain;
+            sumDry   += (double) (dryL * dryL + dryR * dryR);
+            sumWet   += (double) (wetL * wetL + wetR * wetR);
+            sumCross += (double) (dryL * wetL + dryR * wetR);
 
-            // --- Wet sum, Core, Stereo Preserve bed, Bass Anchor, NULL CORE -----------
-            float wetL = strandAL + strandBL;
-            float wetR = strandAR + strandBR;
+            // --- Dry/Wet mix and output trim (both folded into these gains) -------
+            float finalL = c[dryGain] * dryL + c[wetGain] * wetL;
+            float finalR = c[dryGain] * dryR + c[wetGain] * wetR;
 
-            // Core stays Mid-based like the strands - a stable, always-
-            // balanced anchor at the centre, consistent with the orbit.
-            wetL += mid * core;
-            wetR += mid * core;
+            // --- Soft Bypass, then Mono Preview -----------------------------------
+            // Bypass comes after the output trim, so a full bypass is exactly
+            // the input; nothing upstream branches on it, so the orbit keeps
+            // running underneath (ADR-008). Mono Preview comes last, so it
+            // previews whatever is actually being heard (ADR-009).
+            finalL += (dryL - finalL) * c[bypassAmount];
+            finalR += (dryR - finalR) * c[bypassAmount];
 
-            // The Stereo Preserve bed is added after Core, before NULL CORE,
-            // so "NULL CORE removes Wet's Mid component" still applies to the
-            // combined signal as one thing, rather than needing special-
-            // casing for a term that is already Side-only (and so already
-            // mono-safe: L + R of a pure Side signal is 0 by construction).
-            wetL += bedL;
-            wetR += bedR;
-
-            // Bass Anchor's low band: added directly, undelayed and
-            // unpanned, preserving whatever L/R (or M/S) balance it already
-            // had in the input - it never enters the orbit, so it can't be
-            // smeared by strand panning/delay. Deliberately not guaranteed
-            // mono-safe the way the Stereo Preserve bed is: it is exactly as
-            // mono-compatible as the input's own bass was, nothing more or
-            // less (see docs/commercial-upgrade/decisions/ADR-005-bass-anchor.md).
-            wetL += lowL;
-            wetR += lowR;
-
-            const auto nulled = nullCoreProcess (wetL, wetR);
-            wetL += (nulled.left  - wetL) * nullCoreAmount;
-            wetR += (nulled.right - wetR) * nullCoreAmount;
-
-            // --- Wet level matching ---------------------------------------------------
-            // Deterministic (not signal-following, so it cannot pump): predict the
-            // wet path's gain purely from the current geometry and cancel it, so
-            // moving Mix does not change the perceived loudness.
-            //
-            // Each channel carries three copies of the same source at different
-            // delays: strand A (delayed dA), strand B (delayed dB) and the Core
-            // signal (undelayed). Copies at a similar delay add in AMPLITUDE;
-            // once their delays differ by more than a few ms they add in POWER.
-            // So sum the powers plus the pairwise cross terms, each weighted by a
-            // coherence factor from that pair's delay difference:
-            //
-            //   P = SUM(gi^2) + 2 * SUM over i<j of gi*gj*coherence(|di - dj|)
-            //
-            // Getting the Core cross terms right matters: Core is undelayed, so it
-            // sums coherently with whichever strand is currently near zero delay.
-            const float msPerSample = 1000.0f / (float) sampleRate;
-            const auto coherence = [] (float deltaMs) { return std::exp (-std::abs (deltaMs) / 4.0f); };
-
-            const float delayMsA = delaySamplesA * msPerSample;
-            const float delayMsB = delaySamplesB * msPerSample;
-            const float cAB = coherence (delayMsA - delayMsB);
-            const float cAC = coherence (delayMsA);   // strand A against the undelayed Core
-            const float cBC = coherence (delayMsB);   // strand B against the undelayed Core
-
-            const float aL = strandGain * backGainA * (float) gainsA.left;
-            const float aR = strandGain * backGainA * (float) gainsA.right;
-            const float bL = strandGain * backGainB * (float) gainsB.left;
-            const float bR = strandGain * backGainB * (float) gainsB.right;
-
-            const float powerL = aL * aL + bL * bL + core * core
-                               + 2.0f * (aL * bL * cAB + aL * core * cAC + bL * core * cBC);
-            const float powerR = aR * aR + bR * bR + core * core
-                               + 2.0f * (aR * bR * cAB + aR * core * cAC + bR * core * cBC);
-
-            // Reference: a coherent unit input has dry power 1^2 + 1^2 = 2 across the pair.
-            const float wetPower = powerL + powerR;
-            const float makeupTarget = wetPower > 1.0e-9f
-                                     ? std::clamp (std::sqrt (2.0f / wetPower), 1.0f / maxWetMakeupGain, maxWetMakeupGain)
-                                     : 1.0f;
-
-            // NULL CORE is deliberately NOT compensated: that mode is meant to be able
-            // to almost vanish in mono, and for near-mono material the required boost
-            // would be unbounded. The clamp above is the safety net.
-            //
-            // This formula only ever assumed Strand A/B/Core were coherent
-            // copies of the SAME source at different delays - which, since
-            // both strands and Core are always fed from Mid (see the Stereo
-            // Preserve comment above), remains exactly true for any
-            // stereoPreserve value, not just 0. The Stereo Preserve bed
-            // (bedL/bedR) and the Bass Anchor low band (lowL/lowR) are
-            // deliberately NOT included in this prediction: their power
-            // relative to Mid's depends on the input's actual Mid/Side
-            // energy ratio and low-frequency content respectively, neither
-            // of which this formula can know without becoming signal-
-            // adaptive (and risking the pumping this deterministic design
-            // exists to avoid) - see ADR-004 and ADR-005.
-            const float wetMakeup = 1.0f + (makeupTarget - 1.0f) * autoGainAmount;
-            wetL *= wetMakeup;
-            wetR *= wetMakeup;
-
-            // --- Correlation-aware Mix Law ---------------------------------------------
-            // The equal-power Dry/Wet law below is calibrated for UNCORRELATED
-            // Dry/Wet: gD^2 + gW^2 == 1 always, so two uncorrelated unit-power
-            // signals blended by it sum to unit power at every Mix setting.
-            // When Dry and Wet are actually correlated (e.g. high Core, low
-            // Radius/Depth - Wet resembles Dry), the same law lets them add
-            // partially in AMPLITUDE instead of power, which is louder than
-            // unit power - audible as a loudness bump around Mix 50% that
-            // grows with how correlated Dry and Wet are. Slowly tracking that
-            // correlation and cancelling exactly the resulting power error
-            // removes the bump without touching Mix 0% or 100% (see the
-            // derivation below).
-            const float dryPowInst = dryL * dryL + dryR * dryR;
-            const float wetPowInst = wetL * wetL + wetR * wetR;
-            const float crossInst  = dryL * wetL + dryR * wetR;
-
-            corrDryPowState = dryPowInst + corrCoefficient * (corrDryPowState - dryPowInst);
-            corrWetPowState = wetPowInst + corrCoefficient * (corrWetPowState - wetPowInst);
-            corrCrossState  = crossInst  + corrCoefficient * (corrCrossState  - crossInst);
-
-            const float corrDenom = std::sqrt (std::max (corrDryPowState * corrWetPowState, 0.0f));
-            // Undefined when either side is silent - 0 (uncorrelated) is the
-            // safe fallback: predictedPower below reduces to gD^2 + gW^2 == 1,
-            // i.e. exactly the existing equal-power law, so this feature is a
-            // no-op whenever there is nothing (yet) to estimate a correlation from.
-            const float rho = corrDenom > 1.0e-9f
-                             ? std::clamp (corrCrossState / corrDenom, -1.0f, 1.0f)
-                             : 0.0f;
-
-            // --- Dry/Wet mix, output gain ---------------------------------------------
-            const auto dryWet = equalPowerMix (mix);
-
-            // predictedPower == 1 whenever gD == 0 or gW == 0, i.e. at Mix
-            // 0% or 100% - so this correction is exactly a no-op at both
-            // extremes, regardless of rho, which is what keeps "Mix 0% ==
-            // Dry" and the NULL CORE / mono-cancellation invariants exact.
-            const float predictedPower = dryWet.dry * dryWet.dry + dryWet.wet * dryWet.wet
-                                        + 2.0f * rho * dryWet.dry * dryWet.wet;
-            const float maxMixLawGain = dbToGain (maxMixLawCorrectionDb);
-            const float mixLawNormalizer = predictedPower > 1.0e-9f
-                                          ? std::clamp (1.0f / std::sqrt (predictedPower),
-                                                        1.0f / maxMixLawGain, maxMixLawGain)
-                                          : 1.0f;
-            // Gated by the same Auto Gain toggle as the Wet makeup above - one
-            // "keep loudness consistent" switch from the user's perspective,
-            // rather than a second parameter (see Parameters.h §13 guidance
-            // against proliferating IDs).
-            const float mixLawGain = 1.0f + (mixLawNormalizer - 1.0f) * autoGainAmount;
-
-            float finalL = mixLawGain * (dryWet.dry * dryL + dryWet.wet * wetL);
-            float finalR = mixLawGain * (dryWet.dry * dryR + dryWet.wet * wetR);
-
-            finalL *= outGain;
-            finalR *= outGain;
-
-            // --- Soft Bypass: crossfade the finished signal to dry ------------
-            // Deliberately the very last step, after output trim, so the
-            // fully-bypassed output is exactly the sanitized input (dryL/
-            // dryR), independent of Output/Mix/anything else - the same
-            // "Bypass means input==output" contract as the host's own
-            // Bypass (ADR-001), but reachable from inside the plugin and
-            // ramped (softBypassSmoothed, ~30ms) instead of instant. Nothing
-            // upstream of this point ever branches on softBypassAmt, so the
-            // orbit phase, filters, and smoothers keep running normally
-            // underneath a Soft Bypass exactly like ADR-001's host-Bypass
-            // scratch path - see ADR-008.
-            finalL += (dryL - finalL) * softBypassAmt;
-            finalR += (dryR - finalR) * softBypassAmt;
-
-            // --- Mono Preview: fold the finished output down to mono -----------
-            // Deliberately after Soft Bypass, not before, so Mono Preview
-            // previews whatever is actually being heard right now (the
-            // processed signal, or Dry if also bypassed) rather than always
-            // previewing the processed signal regardless of Bypass state.
-            // A monitoring utility only - see ADR-009.
             const float monoSum = 0.5f * (finalL + finalR);
-            finalL += (monoSum - finalL) * monoPreviewAmt;
-            finalR += (monoSum - finalR) * monoPreviewAmt;
-
-            constexpr float antiDenormal = 1.0e-20f;
-            finalL += antiDenormal; finalL -= antiDenormal;
-            finalR += antiDenormal; finalR -= antiDenormal;
+            finalL += (monoSum - finalL) * c[monoAmount];
+            finalR += (monoSum - finalR) * c[monoAmount];
 
             outL[n] = finalL;
             outR[n] = finalR;
-
-            sumLL += (double) finalL * finalL;
-            sumRR += (double) finalR * finalR;
-            sumLR += (double) finalL * finalR;
-
-            if (n == numSamples - 1)
-            {
-                const auto posA = orbitmath::computePosition (thetaA, radius);
-                const auto posB = orbitmath::computePosition (thetaB, radius);
-                const auto centroid = orbitmath::computeCentroid (posA, posB);
-
-                uiThetaA.store ((float) thetaA, std::memory_order_relaxed);
-                uiThetaB.store ((float) thetaB, std::memory_order_relaxed);
-                uiRadius.store (radius, std::memory_order_relaxed);
-                uiCentroidX.store ((float) centroid.x, std::memory_order_relaxed);
-                uiCentroidZ.store ((float) centroid.z, std::memory_order_relaxed);
-                uiCentroidDistance.store ((float) centroid.distance, std::memory_order_relaxed);
-                uiSymmetry.store (symmetry, std::memory_order_relaxed);
-                uiPhaseA.store (phaseAccumA, std::memory_order_relaxed);
-                uiPhi.store ((float) orbitmath::wrapTwoPi (thetaB - thetaA), std::memory_order_relaxed);
-            }
         }
 
-        // --- Publish meters for the UI (once per block) ------------------------------
-        if (numSamples > 0)
+        numAccumulated += numSamples;
+        samplesLeftInInterval -= numSamples;
+        // Land exactly on the target, so rounding can never accumulate.
+        current = samplesLeftInInterval == 0 ? target : c;
+    }
+
+    void HelixEngine::process (juce::AudioBuffer<float>& buffer, int numInputChannels) noexcept
+    {
+        // See the comment on process() in the header: leaving the buffer
+        // untouched is a safe pass-through for situations that should never
+        // occur in the first place.
+        const int numSamples = buffer.getNumSamples();
+        if (! isPrepared || numSamples <= 0 || buffer.getNumChannels() < 2)
+            return;
+
+        auto* left  = buffer.getWritePointer (0);
+        auto* right = buffer.getWritePointer (1);
+        const bool stereoIn = numInputChannels >= 2;
+
+        beginBlockTransport();
+
+        for (int position = 0; position < numSamples;)
         {
-            const double invN = 1.0 / (double) numSamples;
-            const double meanLL = sumLL * invN;
-            const double meanRR = sumRR * invN;
+            if (samplesLeftInInterval == 0)
+                beginControlInterval();
 
-            const float rms = (float) std::sqrt (0.5 * (meanLL + meanRR));
-            uiOutputRms.store (std::isfinite (rms) ? rms : 0.0f, std::memory_order_relaxed);
-
-            // Normalised L/R correlation: +1 mono, 0 uncorrelated, -1 out of phase.
-            // Undefined for silence, so hold at +1 (mono-safe) rather than dividing by zero.
-            const double denom = std::sqrt (meanLL * meanRR);
-            const float correlation = denom > 1.0e-12
-                                     ? (float) std::clamp ((sumLR * invN) / denom, -1.0, 1.0)
-                                     : 1.0f;
-            uiCorrelation.store (std::isfinite (correlation) ? correlation : 1.0f, std::memory_order_relaxed);
+            const int span = juce::jmin (samplesLeftInInterval, numSamples - position);
+            renderSpan (left + position, right + position, stereoIn, span);
+            position += span;
         }
+
+        publishVisualState();
+        publishMeters (buffer);
+    }
+
+    void HelixEngine::publishVisualState() noexcept
+    {
+        // The angles describe the end of the current interval; step back to
+        // the sample that was actually rendered last.
+        const double ahead = (double) samplesLeftInInterval / (double) controlInterval;
+        const double nowA = orbitmath::wrapTwoPi (thetaA - intervalStepA * ahead);
+        const double phi  = orbitmath::wrapTwoPi (thetaB - thetaA - intervalStepPhi * ahead);
+        const double nowB = orbitmath::wrapTwoPi (nowA + phi);
+
+        const auto centroid = orbitmath::computeCentroid (orbitmath::computePosition (nowA, geometry.radius),
+                                                          orbitmath::computePosition (nowB, geometry.radius));
+
+        uiThetaA.store ((float) nowA, std::memory_order_relaxed);
+        uiThetaB.store ((float) nowB, std::memory_order_relaxed);
+        uiRadius.store (geometry.radius, std::memory_order_relaxed);
+        uiCentroidX.store ((float) centroid.x, std::memory_order_relaxed);
+        uiCentroidZ.store ((float) centroid.z, std::memory_order_relaxed);
+        uiCentroidDistance.store ((float) centroid.distance, std::memory_order_relaxed);
+        uiSymmetry.store (geometry.symmetry, std::memory_order_relaxed);
+        uiPhaseA.store (phaseAccumA - intervalStepA * ahead, std::memory_order_relaxed);
+        uiPhi.store ((float) phi, std::memory_order_relaxed);
+    }
+
+    void HelixEngine::publishMeters (const juce::AudioBuffer<float>& buffer) noexcept
+    {
+        const int numSamples = buffer.getNumSamples();
+        const auto* left  = buffer.getReadPointer (0);
+        const auto* right = buffer.getReadPointer (1);
+
+        double sumLL = 0.0, sumRR = 0.0, sumLR = 0.0;
+        float peakL = 0.0f, peakR = 0.0f;
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const double l = left[n], r = right[n];
+            sumLL += l * l;
+            sumRR += r * r;
+            sumLR += l * r;
+            peakL = std::max (peakL, std::abs (left[n]));
+            peakR = std::max (peakR, std::abs (right[n]));
+        }
+
+        const double invN = 1.0 / (double) numSamples;
+        const float rms = (float) std::sqrt (0.5 * (sumLL + sumRR) * invN);
+        uiOutputRms.store (std::isfinite (rms) ? rms : 0.0f, std::memory_order_relaxed);
+
+        // The editor takes and clears these. A race can at worst cost one
+        // block of a meter's peak hold.
+        uiPeakL.store (std::max (peakL, uiPeakL.load (std::memory_order_relaxed)), std::memory_order_relaxed);
+        uiPeakR.store (std::max (peakR, uiPeakR.load (std::memory_order_relaxed)), std::memory_order_relaxed);
+
+        // Normalised L/R correlation: +1 mono, 0 uncorrelated, -1 out of phase.
+        // Averaged over ~100ms, so the reading means the same thing at a 32-
+        // sample block as at a 4096-sample one. Undefined for silence, so hold
+        // at +1 (mono-safe) rather than dividing by zero.
+        const double keep = std::exp (-(double) numSamples / (0.1 * sampleRate));
+        const auto follow = [&] (double& state, double sum) { state = sum * invN + keep * (state - sum * invN); };
+        follow (meterLL, sumLL);
+        follow (meterRR, sumRR);
+        follow (meterLR, sumLR);
+
+        const double denom = std::sqrt (meterLL * meterRR);
+        const float correlation = denom > 1.0e-12 ? (float) std::clamp (meterLR / denom, -1.0, 1.0) : 1.0f;
+        uiCorrelation.store (std::isfinite (correlation) ? correlation : 1.0f, std::memory_order_relaxed);
     }
 
     HelixEngine::VisualState HelixEngine::getVisualState() const noexcept

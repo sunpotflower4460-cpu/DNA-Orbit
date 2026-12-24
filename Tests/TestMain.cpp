@@ -4,6 +4,10 @@
 
 int main (int, char**)
 {
+    // Gives the tests that open the editor a message manager, and shuts JUCE's
+    // singletons down in order at the end, so that leak detectors stay quiet.
+    const juce::ScopedJuceInitialiser_GUI juceInitialiser;
+
     juce::UnitTestRunner runner;
     runner.setAssertOnFailure (false);
     runner.runAllTests();
@@ -19,15 +23,5 @@ int main (int, char**)
 
     std::printf ("\n=== DNA Orbit test summary: %d suite(s) run, %d failure(s) ===\n", numTests, numFailures);
 
-    const int exitCode = numFailures == 0 ? 0 : 1;
-
-    // This is a plain console runner, not a juce::JUCEApplicationBase, so
-    // nothing else calls JUCE's normal shutdown path. Some tests exercise
-    // juce::Timer, which lazily creates a DeletedAtShutdown-derived
-    // ShutdownDetector singleton; without this it is reported as a leak by
-    // every future sanitizer/leak-detector run even though it holds no
-    // application data.
-    juce::DeletedAtShutdown::deleteAll();
-
-    return exitCode;
+    return numFailures == 0 ? 0 : 1;
 }

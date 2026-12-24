@@ -17,6 +17,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Parameters.h"
+#include "Presets.h"
 
 namespace
 {
@@ -26,23 +27,32 @@ namespace
             p->setValueNotifyingHost (p->convertTo0to1 (actual));
     }
 
+    /** A host playing at 120 BPM, so that the synced states can be shown too. */
+    struct FakePlayHead : juce::AudioPlayHead
+    {
+        double ppq = 0.0;
+
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setIsPlaying (true);
+            info.setBpm (120.0);
+            info.setPpqPosition (ppq);
+            info.setTimeSignature (TimeSignature { 4, 4 });
+            return info;
+        }
+    };
+
     struct Scenario
     {
         const char* fileName;
-        float symmetry;
-        float rateHz;
-        bool  nullCore;
-        // Sync ON with no host playhead is the "Sync is on but inert"
-        // state: the editor must say the orbit is still running off the
-        // Rate knob rather than showing a bare SYNC badge (spec 03 3.1).
-        bool  sync;
-        int   page;          // 0 = basic, 1 = detail
-        double secondsToRun;
-        // Editor size to render at. The Detail tab now carries seven
-        // knobs, so the documented minimum (780x540) is the size where a
-        // layout regression would show up first.
-        int   width;
-        int   height;
+        int    page;         // 0 = basic, 1 = detail
+        int    width, height;
+        double secondsToRun = 3.0;
+        const char* presetName = nullptr;
+        // Applied after the preset, as {id, value}.
+        std::vector<std::pair<const char*, float>> values {};
+        bool   hostPlaying = false;
     };
 
     /** Returns true on success, so callers can turn a write failure into a non-zero exit code. */
@@ -54,13 +64,14 @@ namespace
         constexpr int blockSize = 512;
         processor.prepareToPlay (sampleRate, blockSize);
 
-        setParam (processor.apvts, dnaorbit::params::symmetryID, scenario.symmetry);
-        setParam (processor.apvts, dnaorbit::params::rateID, scenario.rateHz);
-        if (auto* nullCore = processor.apvts.getParameter (dnaorbit::params::nullCoreID))
-            nullCore->setValueNotifyingHost (scenario.nullCore ? 1.0f : 0.0f);
+        FakePlayHead playHead;
+        if (scenario.hostPlaying)
+            processor.setPlayHead (&playHead);
 
-        if (auto* sync = processor.apvts.getParameter (dnaorbit::params::syncID))
-            sync->setValueNotifyingHost (scenario.sync ? 1.0f : 0.0f);
+        if (scenario.presetName != nullptr)
+            dnaorbit::presets::apply (processor.apvts, dnaorbit::presets::named (scenario.presetName));
+        for (const auto& [id, value] : scenario.values)
+            setParam (processor.apvts, id, value);
 
         processor.apvts.state.getOrCreateChildWithName (dnaorbit::params::uiStateNodeID, nullptr)
             .setProperty (dnaorbit::params::editorPagePropertyID, scenario.page, nullptr);
@@ -88,6 +99,7 @@ namespace
             }
 
             processor.processBlock (buffer, midi);
+            playHead.ppq += 2.0 * blockSize / sampleRate;
 
             // Let the editor's timers run so the history advances.
             juce::MessageManager::getInstance()->runDispatchLoopUntil (8);
@@ -95,7 +107,7 @@ namespace
 
         juce::MessageManager::getInstance()->runDispatchLoopUntil (120);
 
-        const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), false);
+        const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), false, 2.0f);
         const auto file = outputDir.getChildFile (scenario.fileName);
         file.deleteFile();
 
@@ -137,17 +149,27 @@ int main (int argc, char** argv)
     for (const auto& stale : outputDir.findChildFiles (juce::File::findFiles, false, "*.png"))
         stale.deleteFile();
 
+    namespace id = dnaorbit::params;
     const Scenario scenarios[] = {
-        { "shot_basic_locked.png",  100.0f, 0.50f, false, false, 0, 3.0, 900, 620 },
-        { "shot_detail_locked.png", 100.0f, 0.50f, false, false, 1, 3.0, 900, 620 },
-        { "shot_drift_70.png",       70.0f, 2.00f, false, false, 0, 8.0, 900, 620 },
-        { "shot_drift_40.png",       40.0f, 2.00f, false, false, 0, 8.0, 900, 620 },
-        { "shot_nullcore.png",      100.0f, 0.50f, true,  false, 1, 3.0, 900, 620 },
-        { "shot_sync_no_tempo.png", 100.0f, 0.50f, false, true,  0, 3.0, 900, 620 },
-        // Minimum and maximum of setResizeLimits(), on the Detail tab
-        // where the control density is highest.
-        { "shot_detail_min.png",    100.0f, 0.50f, false, false, 1, 3.0, 780, 540 },
-        { "shot_detail_max.png",    100.0f, 0.50f, false, false, 1, 3.0, 1600, 1100 },
+        { "shot_basic_locked.png",   0, 940, 660 },
+        { "shot_detail_locked.png",  1, 940, 660 },
+        { "shot_basic_preset.png",   0, 940, 660, 3.0, "パッドを回す" },
+        { "shot_drift_70.png",       0, 940, 660, 8.0, nullptr, { { id::symmetryID, 70.0f }, { id::rateID, 2.0f } } },
+        { "shot_drift_40.png",       0, 940, 660, 8.0, nullptr, { { id::symmetryID, 40.0f }, { id::rateID, 2.0f } } },
+        { "shot_ccw.png",            0, 940, 660, 3.0, nullptr, { { id::directionID, 1.0f }, { id::rateID, 1.0f } } },
+        { "shot_nullcore.png",       1, 940, 660, 3.0, "実験:中心を消す" },
+        { "shot_bypass.png",         0, 940, 660, 3.0, nullptr, { { id::softBypassID, 1.0f }, { id::monoPreviewID, 1.0f } } },
+        // Sync ON with no host playhead is the "Sync is on but inert" state:
+        // the editor must say the orbit still runs off the Rate knob rather
+        // than showing a bare SYNC badge (spec 03 3.1).
+        { "shot_sync_no_tempo.png",  0, 940, 660, 3.0, nullptr, { { id::syncID, 1.0f } } },
+        { "shot_host_lock.png",      1, 940, 660, 3.0, "1小節で1周", {}, true },
+        // Minimum and maximum of setResizeLimits(). A layout regression shows
+        // up first at the minimum, on the Detail tab.
+        { "shot_basic_min.png",      0, 780, 540 },
+        { "shot_detail_min.png",     1, 780, 540 },
+        { "shot_basic_max.png",      0, 1600, 1100 },
+        { "shot_detail_max.png",     1, 1600, 1100 },
     };
 
     bool allOk = true;
