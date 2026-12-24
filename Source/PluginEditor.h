@@ -18,7 +18,6 @@ public:
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
     void mouseDown (const juce::MouseEvent&) override;
-    void mouseUp (const juce::MouseEvent&) override;
 
     static constexpr int minWidth = 780, minHeight = 540, maxWidth = 1600, maxHeight = 1100;
     static constexpr int defaultWidth = 940, defaultHeight = 660;

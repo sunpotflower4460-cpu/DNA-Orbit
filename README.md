@@ -335,21 +335,13 @@ audible would produce a mixture of the two. See `Source/AbCompare.h`.
 
 ### Undo/Redo
 
-Every parameter change and preset application supports Ctrl+Z / Ctrl+Shift+Z
-(Cmd+Z / Cmd+Shift+Z on macOS) inside the plugin window. This uses APVTS's
-standard mechanism: `DNAOrbitAudioProcessor` owns a `juce::UndoManager` and
-passes it to its `AudioProcessorValueTreeState` constructor (instead of
-`nullptr`), so every `SliderAttachment`/`ButtonAttachment`/`ComboBoxAttachment`
-change is automatically undoable — no extra wiring per control.
-
-Applying a factory preset opens a single named Undo transaction before
-touching any parameter (`Presets::apply`'s optional `undoManagerForOneStep`
-argument), so undoing a preset pick is one Ctrl+Z, not one per parameter it
-touched. See `docs/commercial-upgrade/decisions/ADR-009-ui-ux-batch.md` for
-the full design, including a note on why some of this had to be tested by
-driving APVTS's underlying `ValueTree` directly rather than through a
-message loop (`JUCE_MODAL_LOOPS_PERMITTED` is off for plugin targets, so
-`Tests/UndoRedoTests.cpp` can't pump one the way a real host does).
+Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y; Cmd on macOS) and the header's arrows undo
+and redo what was done *in the editor*: one gesture is one step, a preset is
+one step, and quick repeats on one knob (wheel notches, a held arrow key) merge.
+Host automation is never recorded and never clears the redo history. This is
+`Source/EditHistory.h`, which listens for change gestures; APVTS's own
+UndoManager support is deliberately not used, see
+`docs/commercial-upgrade/decisions/ADR-020-edit-history-and-review.md`.
 
 The plugin build sets `EDITOR_WANTS_KEYBOARD_FOCUS TRUE` in `CMakeLists.txt`
 specifically so these shortcuts work in VST3/AU, not just Standalone — see
@@ -656,12 +648,9 @@ built-in `UnitTest` framework:
   covers it, at 44.1/48/96/192kHz. Covers the real worst case — the lowest
   *engaged* Bass Anchor crossover (21Hz; 20Hz takes the bypass branch), which
   rings for up to about 67ms.
-- **UndoRedo** — that `apvts` is wired to the processor's own UndoManager,
-  that undoing/redoing a single parameter change works, that multiple
-  changes grouped into one transaction undo/redo together (the mechanism
-  `Presets::apply`'s one-step-per-preset behaviour relies on), and that
-  `Presets::apply` opens a transaction named after the preset when given an
-  UndoManager.
+- **UndoRedo** — one gesture is one step, automation is neither recorded nor
+  clears the redo history, repeats merge while separate edits do not, and a
+  preset is announced to the host with proper change gestures.
 - **PresetIntensity** — that every factory preset measures a minimum stereo
   width (1 - L/R correlation) on a mono-centred test signal, guarding
   against the presets silently drifting back to the barely-audible values

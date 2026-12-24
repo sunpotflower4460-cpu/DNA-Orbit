@@ -1,5 +1,6 @@
 #include "HelixView3D.h"
 #include "DnaLookAndFeel.h"
+#include "ParamSlider.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,12 +48,12 @@ namespace dnaorbit::ui
     }
 
     void HelixView3D::setControlledParameters (juce::RangedAudioParameter* radius, juce::RangedAudioParameter* depth,
-                                               juce::RangedAudioParameter* rate, juce::UndoManager* undoManager)
+                                               juce::RangedAudioParameter* rate, EditHistory* editHistory)
     {
         radiusParameter = radius;
         depthParameter = depth;
         rateParameter = rate;
-        undo = undoManager;
+        edits = editHistory;
         setMouseCursor (juce::MouseCursor::DraggingHandCursor);
     }
 
@@ -677,9 +678,6 @@ namespace dnaorbit::ui
         if (! dragging)
         {
             // Only now: a plain click must not touch the host's automation.
-            if (undo != nullptr)
-                undo->beginNewTransaction();
-
             dragging = true;
             dragRadius = radiusParameter->getValue();
             dragDepth = depthParameter->getValue();
@@ -719,6 +717,7 @@ namespace dnaorbit::ui
     void HelixView3D::mouseDoubleClick (const juce::MouseEvent&)
     {
         endDrag();
+        const EditHistory::ScopedStep step (edits);
         for (auto* parameter : { radiusParameter, depthParameter })
         {
             if (parameter == nullptr)
@@ -740,7 +739,7 @@ namespace dnaorbit::ui
             return;
 
         rateParameter->beginChangeGesture();
-        rateParameter->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, rateParameter->getValue() + amount));
+        rateParameter->setValueNotifyingHost (steppedValue (*rateParameter, amount));
         rateParameter->endChangeGesture();
     }
 

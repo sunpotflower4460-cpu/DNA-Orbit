@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "EditHistory.h"
 #include "Parameters.h"
 
 /**
@@ -73,7 +74,7 @@ namespace dnaorbit::ab
      * Not undoable, and it clears the undo history: a step recorded while A was
      * audible would otherwise be "undone" onto B. Switching back is the undo.
      */
-    inline void toggle (juce::AudioProcessorValueTreeState& apvts, juce::UndoManager* undoManager = nullptr)
+    inline void toggle (juce::AudioProcessorValueTreeState& apvts, EditHistory* history = nullptr)
     {
         auto ab = node (apvts);
         const auto incoming = ab.getChildWithName (storedNodeID).createCopy();
@@ -100,10 +101,7 @@ namespace dnaorbit::ab
         ab.getParent().setProperty (params::presetNamePropertyID,
                                     incoming.getProperty (params::presetNamePropertyID, juce::String()), nullptr);
 
-        // Parameter changes reach the tree (and the undo history) only when
-        // flushed, which copyState() does, so flush before clearing.
-        apvts.copyState();
-        if (undoManager != nullptr)
-            undoManager->clearUndoHistory();
+        if (history != nullptr)
+            history->clear();
     }
 }

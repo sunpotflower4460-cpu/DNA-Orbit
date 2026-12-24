@@ -1,35 +1,12 @@
 #include <juce_core/juce_core.h>
 #include "PluginProcessor.h"
+#include "AbCompare.h"
 #include "Presets.h"
 
 using namespace dnaorbit;
 
 namespace
 {
-    // AudioProcessorValueTreeState mirrors parameter changes into its
-    // ValueTree - the thing the UndoManager actually records - on an
-    // internal ~10Hz juce::Timer (AudioProcessorValueTreeState::
-    // timerCallback() in JUCE), not synchronously with
-    // setValueNotifyingHost(). Undoing/redoing a ValueTree property change
-    // itself IS synchronous (ValueTree::Listener fires immediately, which
-    // is what pushes the reverted value back into the live parameter), but
-    // there is no way to force that timer to fire early from outside APVTS,
-    // and JUCE_MODAL_LOOPS_PERMITTED is off for plugin targets, so this
-    // test harness cannot pump a message loop to wait for it either.
-    //
-    // These tests therefore drive the same ValueTree node the timer would
-    // eventually write to, directly - exercising the exact mechanism Undo/
-    // Redo depends on (a "PARAM" child of apvts.state with "id"/"value"
-    // properties; the same schema Tests/StateTests.cpp already relies on
-    // via the XML round trip) without needing the timer. What this does
-    // NOT cover is the end-to-end path from a real UI drag through to a
-    // flushed Undo step, which needs a real host/message loop - see
-    // MANUAL_REQUIRED.md.
-    juce::ValueTree findParamNode (juce::AudioProcessorValueTreeState& apvts, const char* paramID)
-    {
-        return apvts.state.getChildWithProperty (juce::Identifier ("id"), juce::String (paramID));
-    }
-
     class UndoRedoTests : public juce::UnitTest
     {
     public:
@@ -37,86 +14,113 @@ namespace
 
         void runTest() override
         {
-            beginTest ("apvts is wired to the processor's own UndoManager");
+            beginTest ("One gesture is one step, however many values it passes through");
             {
-                DNAOrbitAudioProcessor processor;
-                expect (processor.apvts.undoManager == &processor.undoManager,
-                        "APVTS must be constructed with the processor's UndoManager, or Undo/Redo can never work");
+                DNAOrbitAudioProcessor p;
+                const float before = get (p, params::mixID);
+                auto* mix = p.apvts.getParameter (params::mixID);
+                mix->beginChangeGesture();
+                for (const float value : { 0.5f, 0.6f, 0.9f })
+                    mix->setValueNotifyingHost (value);
+                mix->endChangeGesture();
+
+                p.edits.undo();
+                expectWithinAbsoluteError (get (p, params::mixID), before, 1.0e-3f);
+                expect (! p.edits.canUndo());
+                p.edits.redo();
+                expectWithinAbsoluteError (get (p, params::mixID), 90.0f, 1.0e-3f);
+                expect (! p.edits.canRedo());
             }
 
-            beginTest ("Undo reverts a single parameter change, Redo restores it");
+            beginTest ("Automation is neither recorded nor allowed to clear the redo history");
             {
-                DNAOrbitAudioProcessor processor;
-                auto* mixParam = processor.apvts.getParameter (params::mixID);
-                const float beforeDenorm = mixParam->convertFrom0to1 (mixParam->getValue());
-
-                auto node = findParamNode (processor.apvts, params::mixID);
-                expect (node.isValid(), "Test setup: the mix parameter's PARAM node must already exist in apvts.state");
-
-                processor.undoManager.beginNewTransaction ("Mix");
-                node.setProperty ("value", 90.0f, &processor.undoManager);
-
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), 90.0f, 1.0e-3f,
-                                            "Sanity: writing the ValueTree node must update the live parameter");
-
-                processor.undoManager.undo();
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), beforeDenorm, 1.0e-3f,
-                                            "Undo must restore the parameter's value from before the change");
-
-                processor.undoManager.redo();
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), 90.0f, 1.0e-3f,
-                                            "Redo must restore the changed value");
+                DNAOrbitAudioProcessor p;
+                edit (p, params::mixID, 0.9f);
+                automate (p, params::radiusID, 0.1f);
+                p.apvts.copyState(); // what APVTS's timer does
+                p.edits.undo();
+                expectWithinAbsoluteError (get (p, params::radiusID), 10.0f, 1.0e-3f, "Undo must leave automation alone");
+                automate (p, params::radiusID, 0.2f);
+                p.apvts.copyState();
+                expect (p.edits.canRedo());
             }
 
-            beginTest ("Multiple parameter changes grouped into one transaction undo/redo together");
+            beginTest ("Edits right after one another stay separate, except repeats on one knob");
             {
-                // This is the mechanism Presets::apply()'s undoManagerForOneStep
-                // argument relies on to make "pick a preset" a single Ctrl+Z,
-                // rather than one Ctrl+Z per parameter the preset touches.
-                DNAOrbitAudioProcessor processor;
-                auto* mixParam = processor.apvts.getParameter (params::mixID);
-                auto* radiusParam = processor.apvts.getParameter (params::radiusID);
-                const float mixBefore = mixParam->convertFrom0to1 (mixParam->getValue());
-                const float radiusBefore = radiusParam->convertFrom0to1 (radiusParam->getValue());
+                DNAOrbitAudioProcessor p;
+                presets::apply (p.apvts, presets::presets[0], &p.edits);
+                const float presetRate = get (p, params::rateID);
+                edit (p, params::rateID, 0.5f);
+                edit (p, params::rateID, 0.6f); // e.g. two wheel notches
+                p.edits.undo();
+                expectWithinAbsoluteError (get (p, params::rateID), presetRate, 1.0e-4f);
+                expect (presets::matchesCurrentState (p.apvts, presets::presets[0]), "The preset itself is another step");
 
-                auto mixNode = findParamNode (processor.apvts, params::mixID);
-                auto radiusNode = findParamNode (processor.apvts, params::radiusID);
-
-                processor.undoManager.beginNewTransaction ("Preset");
-                mixNode.setProperty ("value", 12.0f, &processor.undoManager);
-                radiusNode.setProperty ("value", 34.0f, &processor.undoManager);
-
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), 12.0f, 1.0e-3f);
-                expectWithinAbsoluteError (radiusParam->convertFrom0to1 (radiusParam->getValue()), 34.0f, 1.0e-3f);
-
-                processor.undoManager.undo();
-
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), mixBefore, 1.0e-3f,
-                                            "A single Undo must revert every change made within the same transaction");
-                expectWithinAbsoluteError (radiusParam->convertFrom0to1 (radiusParam->getValue()), radiusBefore, 1.0e-3f,
-                                            "A single Undo must revert every change made within the same transaction");
-
-                processor.undoManager.redo();
-                expectWithinAbsoluteError (mixParam->convertFrom0to1 (mixParam->getValue()), 12.0f, 1.0e-3f,
-                                            "A single Redo must restore every change made within the same transaction");
-                expectWithinAbsoluteError (radiusParam->convertFrom0to1 (radiusParam->getValue()), 34.0f, 1.0e-3f,
-                                            "A single Redo must restore every change made within the same transaction");
+                edit (p, params::softBypassID, 1.0f);
+                edit (p, params::softBypassID, 0.0f);
+                p.edits.undo();
+                expectEquals (get (p, params::softBypassID), 1.0f, "Switches never merge");
             }
 
-            beginTest ("Presets::apply opens exactly one transaction when given an UndoManager");
+            beginTest ("Overlapping gestures and ScopedSteps form one step");
             {
-                // A narrower, black-box check that doesn't depend on the
-                // flush timer: beginNewTransaction() changes the manager's
-                // current transaction name, which is directly observable.
-                DNAOrbitAudioProcessor processor;
-                const auto& preset = presets::presets[1];
-
-                processor.undoManager.beginNewTransaction ("before");
-                presets::apply (processor.apvts, preset, &processor.undoManager);
-
-                expect (processor.undoManager.getCurrentTransactionName() == juce::String (juce::CharPointer_UTF8 (preset.name)),
-                        "Presets::apply must open a transaction named after the preset when given an UndoManager");
+                DNAOrbitAudioProcessor p;
+                const float radius = get (p, params::radiusID), depth = get (p, params::depthID);
+                {
+                    const EditHistory::ScopedStep step (&p.edits);
+                    edit (p, params::radiusID, 0.1f);
+                    edit (p, params::depthID, 0.2f);
+                }
+                p.edits.undo();
+                expectWithinAbsoluteError (get (p, params::radiusID), radius, 1.0e-3f);
+                expectWithinAbsoluteError (get (p, params::depthID), depth, 1.0e-3f);
+                expect (! p.edits.canUndo());
             }
+
+            beginTest ("A gesture that ends where it began leaves no step");
+            {
+                DNAOrbitAudioProcessor p;
+                auto* mix = p.apvts.getParameter (params::mixID);
+                edit (p, params::mixID, mix->getValue());
+                expect (! p.edits.canUndo());
+            }
+
+            beginTest ("A preset announces every change to the host as an edit");
+            {
+                struct Counter : juce::AudioProcessorListener
+                {
+                    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override { bare += open == 0 ? 1 : 0; ++changes; }
+                    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override {}
+                    void audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int) override { ++open; }
+                    void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int) override { --open; }
+                    int open = 0, changes = 0, bare = 0;
+                };
+                DNAOrbitAudioProcessor p;
+                Counter counter;
+                p.addListener (&counter);
+                presets::apply (p.apvts, presets::presets[8], &p.edits);
+                p.edits.undo();
+                p.removeListener (&counter);
+                expectGreaterThan (counter.changes, 4);
+                expectEquals (counter.bare, 0);
+                expectEquals (counter.open, 0);
+            }
+        }
+
+    private:
+        static float get (DNAOrbitAudioProcessor& p, const char* id) { return p.apvts.getRawParameterValue (id)->load(); }
+
+        static void automate (DNAOrbitAudioProcessor& p, const char* id, float normalised)
+        {
+            p.apvts.getParameter (id)->setValueNotifyingHost (normalised);
+        }
+
+        static void edit (DNAOrbitAudioProcessor& p, const char* id, float normalised)
+        {
+            auto* parameter = p.apvts.getParameter (id);
+            parameter->beginChangeGesture();
+            parameter->setValueNotifyingHost (normalised);
+            parameter->endChangeGesture();
         }
     };
 

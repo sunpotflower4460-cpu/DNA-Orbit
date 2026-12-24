@@ -10,7 +10,7 @@
 
 ## 状態
 
-- Accepted
+- Accepted(Undoの記録方式はADR-020で置き換え)
 
 ## 題名
 

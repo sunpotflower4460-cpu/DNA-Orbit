@@ -236,19 +236,12 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
   from this kind of utility) needs a real listening session.
 
 - **Undo/Redo end-to-end in a real host** (see
-  `docs/commercial-upgrade/decisions/ADR-009-ui-ux-batch.md` and
-  `ADR-012-editor-keyboard-focus.md`): the Undo/Redo mechanism itself (a
-  single parameter change, a multi-parameter transaction, `Presets::apply`'s
-  one-transaction-per-preset behaviour) is verified in
-  `Tests/UndoRedoTests.cpp` by driving APVTS's ValueTree directly, because
-  this headless container's test runner has no message loop to pump
-  (`JUCE_MODAL_LOOPS_PERMITTED` is off for plugin targets, so
-  `MessageManager::runDispatchLoopUntil()` isn't available) and
-  AudioProcessorValueTreeState only mirrors parameter changes into that
-  ValueTree - the thing Undo/Redo actually records - via its own internal
-  ~10Hz timer. The full path (dragging knobs and the 3D view with a mouse,
-  then Ctrl+Z / Ctrl+Shift+Z) was since exercised once by hand on the built
-  VST3 in a minimal JUCE-based host under Xvfb, and worked; that is not a DAW.
+  `docs/commercial-upgrade/decisions/ADR-020-edit-history-and-review.md` and
+  `ADR-012-editor-keyboard-focus.md`): recording, merging and the separation
+  from automation are unit-tested, and dragging knobs and the 3D view followed
+  by Ctrl+Z / Ctrl+Shift+Z was exercised with a simulated mouse on the built
+  VST3 in a minimal JUCE-based host under Xvfb. No DAW was involved. Also check
+  that picking a preset is recorded in touch/latch automation mode.
 
   ADR-012 fixed a real bug found by comparing this branch's
   `CMakeLists.txt` against a parallel one: `EDITOR_WANTS_KEYBOARD_FOCUS`

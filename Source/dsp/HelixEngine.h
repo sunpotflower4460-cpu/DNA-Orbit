@@ -261,10 +261,10 @@ namespace dnaorbit::dsp
         /** Current values of the smoothed parameters that only computeControls() needs. */
         struct Geometry
         {
-            float radius = 0.8f, depth = 0.55f, symmetry = 1.0f, twistMs = 5.0f, core = 0.0f,
+            float radius = 0.8f, depth = 0.55f, symmetry = 1.0f, core = 0.0f,
                   mix = 0.35f, output = 1.0f, nullCore = 0.0f, autoGain = 1.0f, preserve = 0.0f,
                   bypass = 0.0f, mono = 0.0f, bass = 0.0f,
-                  backAttenDb = 4.0f, backCutoffHz = 5000.0f, backDelayMs = 8.0f;
+                  backAttenDb = 4.0f, backCutoffHz = 5000.0f;
         };
 
         void readSmoothers (int samplesToAdvance) noexcept;
@@ -272,7 +272,10 @@ namespace dnaorbit::dsp
         void updateMixLawEstimate() noexcept;
         void beginBlockTransport() noexcept;
         void beginControlInterval() noexcept;
-        void jumpOrbitTo (double newThetaA) noexcept;
+        void jumpOrbitTo (double newThetaA, double newThetaB) noexcept;
+        double hostThetaB() const noexcept;
+        void beginGhostCrossfade() noexcept;
+        void followDelaySettings() noexcept;
         void advanceStrandB (double orbitStep, double sharedStep) noexcept;
         void renderSpan (float* left, float* right, bool stereoIn, int numSamples) noexcept;
         void publishVisualState() noexcept;
@@ -288,15 +291,29 @@ namespace dnaorbit::dsp
         double intervalStepA = 0.0, intervalStepPhi = 0.0;
 
         /**
-         * After a transport jump the previous read positions/gains stay alive
-         * as a "ghost" and crossfade out. Sweeping the delay across the jump
-         * instead would be heard as a pitch chirp.
+         * After a transport jump, or a large change of a delay setting, the
+         * previous read positions/gains stay alive as a "ghost" and crossfade
+         * out. Sweeping the delay across the jump instead would be heard as a
+         * pitch chirp.
          */
         ControlFrame ghost {};
         int ghostRemaining = 0, ghostTotal = 1;
+        /** The ghost that was still fading when a second jump arrived; it keeps fading underneath. */
+        ControlFrame olderGhost {};
+        int olderGhostRemaining = 0;
         static constexpr double jumpCrossfadeSeconds = 0.03;
         /** Host Lock errors above this (radians) are transport jumps, not drift. */
         static constexpr double jumpThreshold = 0.15;
+
+        /**
+         * The delays that Twist, Depth and Character ask for, and the ones in
+         * use. Slow changes glide, at a rate that bends the pitch by at most
+         * 1%; anything the glide cannot keep up with crossfades instead.
+         */
+        struct DelaySettings { float twistMs = 5.0f, backMs = 4.4f; };
+        DelaySettings delaysWanted, delays;
+        static constexpr float delayGlideMsPerSecond = 10.0f;
+        static constexpr float delayJumpThresholdMs = 0.3f;
 
         double sampleRate = 44100.0;
         bool   isPrepared = false;
@@ -332,7 +349,6 @@ namespace dnaorbit::dsp
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> radiusSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> depthSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> symmetrySmoothed;
-        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> twistSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> coreSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> mixSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outputGainSmoothed;
@@ -346,7 +362,7 @@ namespace dnaorbit::dsp
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> monoPreviewSmoothed;
 
         // Character and Bass Anchor.
-        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> backAttenSmoothed, backCutoffSmoothed, backDelaySmoothed;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> backAttenSmoothed, backCutoffSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bassAnchorHzSmoothed, bassAmountSmoothed;
 
         /**
@@ -385,8 +401,11 @@ namespace dnaorbit::dsp
         // Host Lock: the PPQ-derived angle at the next sample to be rendered.
         bool   hostLockActive = false;
         double hostTheta = 0.0;
+        double hostTurns = 0.0;         ///< the same position as signed, unwrapped turns of strand A
         double hostIncrement = 0.0;     ///< radians per sample
         double hostLockDecay = 0.0;     ///< error remaining after one controlInterval
+        double hostDriftDecay = 0.0;    ///< the same for strand B's drift, see advanceStrandB()
+        static constexpr double hostDriftTimeConstantSeconds = 0.5;
 
         // Per-strand processing chains.
         OnePoleLowPass lowPassA, lowPassB;

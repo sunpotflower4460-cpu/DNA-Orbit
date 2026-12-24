@@ -24,6 +24,10 @@ namespace dnaorbit::ui
         void update (const Data&);
 
         void paint (juce::Graphics&) override;
+        std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+
+        /** The read-outs in words. */
+        juce::String describe() const;
 
     private:
         struct Meter

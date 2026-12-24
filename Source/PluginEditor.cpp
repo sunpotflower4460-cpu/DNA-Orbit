@@ -87,7 +87,7 @@ DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcess
                           + jp ("左右ドラッグで広がり、上下ドラッグで立体感、ホイールで速さが変わります。")
                           + jp ("Shiftで微調整、ダブルクリックで広がりと立体感が初期値に戻ります。"));
     helixView.setControlledParameters (p.apvts.getParameter (params::radiusID), p.apvts.getParameter (params::depthID),
-                                       p.apvts.getParameter (params::rateID), &p.undoManager);
+                                       p.apvts.getParameter (params::rateID), &p.edits);
     addAndMakeVisible (helixView);
 
     readouts.setTitle (jp ("いまの状態"));
@@ -128,6 +128,7 @@ DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcess
 
     // Read before anything below lays the editor out, since resized() saves
     // the size it is given.
+    const juce::ScopedLock lock (p.stateLock);
     const int savedWidth  = uiStateTree().getProperty (params::editorWidthPropertyID, defaultWidth);
     const int savedHeight = uiStateTree().getProperty (params::editorHeightPropertyID, defaultHeight);
 
@@ -139,8 +140,10 @@ DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcess
 
     // For the undo shortcuts: unhandled key presses bubble up to here.
     setWantsKeyboardFocus (true);
-    addMouseListener (this, true); // see mouseDown() and mouseUp()
+    addMouseListener (this, true); // see mouseDown()
 
+    // Whatever peaked while no editor was open is old news.
+    p.getEngine().takeOutputPeaks();
     timerCallback();
     startTimerHz (24);
 }
@@ -214,13 +217,15 @@ void DNAOrbitAudioProcessorEditor::setUpHeader()
                          + jp ("切り替えると、元に戻す履歴は消えます。"));
     abButton.onClick = [this]
     {
-        ab::toggle (processorRef.apvts, &processorRef.undoManager);
+        const juce::ScopedLock lock (processorRef.stateLock);
+        ab::toggle (processorRef.apvts, &processorRef.edits);
         timerCallback();
     };
     addAndMakeVisible (abButton);
 
     copyButton.onClick = [this]
     {
+        const juce::ScopedLock lock (processorRef.stateLock);
         ab::copyActiveToOther (processorRef.apvts);
     };
     addAndMakeVisible (copyButton);
@@ -394,7 +399,8 @@ float DNAOrbitAudioProcessorEditor::parameterValue (const char* paramID) const
 
 void DNAOrbitAudioProcessorEditor::applyPreset (int presetIndex)
 {
-    presets::apply (processorRef.apvts, presets::presets[presetIndex], &processorRef.undoManager);
+    const juce::ScopedLock lock (processorRef.stateLock);
+    presets::apply (processorRef.apvts, presets::presets[presetIndex], &processorRef.edits);
     timerCallback();
 }
 
@@ -405,35 +411,26 @@ void DNAOrbitAudioProcessorEditor::stepPreset (int step)
                                         : (currentPresetIndex + step + count) % count);
 }
 
-// APVTS hands parameter edits to the undo history up to half a second late.
-// copyState() makes it do so now, so the very last edit is always undoable.
 void DNAOrbitAudioProcessorEditor::undo()
 {
-    processorRef.apvts.copyState();
-    processorRef.undoManager.undo();
+    const juce::ScopedLock lock (processorRef.stateLock);
+    processorRef.edits.undo();
     timerCallback();
 }
 
 void DNAOrbitAudioProcessorEditor::redo()
 {
-    processorRef.apvts.copyState();
-    processorRef.undoManager.redo();
+    const juce::ScopedLock lock (processorRef.stateLock);
+    processorRef.edits.redo();
     timerCallback();
 }
 
-// Both of these are also called for every child (see the constructor). A click
+// Also called for every child (see the constructor). A click
 // anywhere brings the undo shortcuts to life without leaving a button focused.
 void DNAOrbitAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 {
     if (dynamic_cast<juce::TextEditor*> (event.eventComponent) == nullptr)
         grabKeyboardFocus();
-}
-
-// Flushing at the end of
-// each gesture keeps two quick edits from landing in one undo step.
-void DNAOrbitAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
-{
-    processorRef.apvts.copyState();
 }
 
 bool DNAOrbitAudioProcessorEditor::keyPressed (const juce::KeyPress& key)
@@ -457,6 +454,7 @@ bool DNAOrbitAudioProcessorEditor::keyPressed (const juce::KeyPress& key)
 void DNAOrbitAudioProcessorEditor::showPage (int page)
 {
     currentPage = juce::jlimit (0, 1, page);
+    const juce::ScopedLock lock (processorRef.stateLock);
     uiStateTree().setProperty (params::editorPagePropertyID, currentPage, nullptr);
 
     const bool basic = currentPage == 0;
@@ -497,6 +495,12 @@ void DNAOrbitAudioProcessorEditor::showPage (int page)
 
 void DNAOrbitAudioProcessorEditor::timerCallback()
 {
+    // Never wait here: if the host is busy loading or saving state on another
+    // thread, the next tick is soon enough.
+    const juce::ScopedTryLock lock (processorRef.stateLock);
+    if (! lock.isLocked())
+        return;
+
     refreshHeader();
     refreshTransport();
     refreshInertControls();
@@ -527,8 +531,8 @@ void DNAOrbitAudioProcessorEditor::refreshHeader()
     revertButton.setEnabled (currentPresetIndex >= 0
                              && ! presets::matchesCurrentState (processorRef.apvts, presets::presets[currentPresetIndex]));
 
-    undoButton.setEnabled (processorRef.undoManager.canUndo());
-    redoButton.setEnabled (processorRef.undoManager.canRedo());
+    undoButton.setEnabled (processorRef.edits.canUndo());
+    redoButton.setEnabled (processorRef.edits.canRedo());
 
     const int slot = ab::activeSlot (processorRef.apvts);
     if (slot != abButton.activeSlot || copyButton.getButtonText().isEmpty())
@@ -635,6 +639,7 @@ void DNAOrbitAudioProcessorEditor::resized()
     if (getLocalBounds().isEmpty())
         return;
 
+    const juce::ScopedLock lock (processorRef.stateLock);
     uiStateTree().setProperty (params::editorWidthPropertyID, getWidth(), nullptr);
     uiStateTree().setProperty (params::editorHeightPropertyID, getHeight(), nullptr);
 

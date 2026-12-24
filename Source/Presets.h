@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "EditHistory.h"
 #include "Parameters.h"
 
 /**
@@ -114,29 +115,26 @@ namespace dnaorbit::presets
      * Sets every parameter from the preset, so the resulting sound never
      * depends on state the preset didn't explicitly specify.
      *
-     * If undoManagerForOneStep is non-null, every parameter this preset
-     * touches is grouped into a single Undo step (a new transaction is
-     * opened once, before any parameter changes) - without this, undoing a
-     * preset application would require one Ctrl+Z per parameter, since
-     * APVTS otherwise starts a fresh transaction boundary only when told to.
-     * Left null (the default) for GUI-independent unit testing, where no
-     * UndoManager exists at all.
+     * With a history, the whole preset - its name included - is one undo step.
+     * Every changed parameter is announced to the host as an edit, like a knob
+     * movement, so that touch/latch automation records it.
      */
     inline void apply (juce::AudioProcessorValueTreeState& apvts, const Preset& preset,
-                        juce::UndoManager* undoManagerForOneStep = nullptr)
+                        EditHistory* history = nullptr)
     {
-        // Parameter edits reach the undo history only when APVTS flushes them,
-        // up to half a second late. Flush on both sides of the transaction, so
-        // this step holds the whole preset and nothing but the preset.
-        apvts.copyState();
-
-        if (undoManagerForOneStep != nullptr)
-            undoManagerForOneStep->beginNewTransaction (juce::String (juce::CharPointer_UTF8 (preset.name)));
+        const EditHistory::ScopedStep step (history);
 
         auto set = [&apvts] (const char* id, float actualValue)
         {
-            if (auto* parameter = apvts.getParameter (id))
-                parameter->setValueNotifyingHost (parameter->convertTo0to1 (actualValue));
+            auto* parameter = apvts.getParameter (id);
+            if (parameter == nullptr)
+                return;
+            const float value = parameter->convertTo0to1 (actualValue);
+            if (juce::approximatelyEqual (value, parameter->getValue()))
+                return;
+            parameter->beginChangeGesture();
+            parameter->setValueNotifyingHost (value);
+            parameter->endChangeGesture();
         };
 
         set (params::rateID, preset.rateHz);
@@ -161,10 +159,7 @@ namespace dnaorbit::presets
         set (params::monoPreviewID, preset.monoPreview ? 1.0f : 0.0f);
 
         // Part of the same step, so undoing the preset also undoes its name.
-        apvts.state.getOrCreateChildWithName (params::uiStateNodeID, nullptr)
-            .setProperty (params::presetNamePropertyID,
-                          juce::String (juce::CharPointer_UTF8 (preset.name)), undoManagerForOneStep);
-        apvts.copyState();
+        EditHistory::setPresetName (apvts, juce::String (juce::CharPointer_UTF8 (preset.name)), history);
     }
 
     /**

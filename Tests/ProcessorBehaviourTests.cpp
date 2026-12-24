@@ -1,4 +1,7 @@
 #include <juce_core/juce_core.h>
+#include <atomic>
+#include <thread>
+#include "ui/ParamSlider.h"
 #include "AbCompare.h"
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
@@ -115,7 +118,7 @@ namespace
                 presets::apply (apvts, presets::presets[0]);
                 const float radiusA = get (processor, params::radiusID);
 
-                ab::toggle (apvts, &processor.undoManager);
+                ab::toggle (apvts, &processor.edits);
                 expectEquals (ab::activeSlot (apvts), 1);
                 expectWithinAbsoluteError (get (processor, params::radiusID), radiusA, 1.0e-3f, "B starts as a copy of A");
 
@@ -123,18 +126,18 @@ namespace
                 set (processor, params::softBypassID, 1.0f);
                 presets::apply (apvts, presets::presets[4]);
                 set (processor, params::softBypassID, 1.0f);
-                ab::toggle (apvts, &processor.undoManager);
+                ab::toggle (apvts, &processor.edits);
                 expectEquals (ab::activeSlot (apvts), 0);
                 expect (presets::matchesCurrentState (apvts, presets::presets[0]), "A must come back unchanged");
                 expectEquals (presetName (apvts), juce::String (juce::CharPointer_UTF8 (presets::presets[0].name)));
                 expect (get (processor, params::softBypassID) > 0.5f, "Bypass must not be switched by A/B");
-                expect (! processor.undoManager.canUndo(), "Undo must not reach across a switch");
+                expect (! processor.edits.canUndo(), "Undo must not reach across a switch");
 
                 juce::MemoryBlock saved;
                 processor.getStateInformation (saved);
                 DNAOrbitAudioProcessor restored;
                 restored.setStateInformation (saved.getData(), (int) saved.getSize());
-                ab::toggle (restored.apvts, &restored.undoManager);
+                ab::toggle (restored.apvts, &restored.edits);
                 expect (presets::matchesCurrentState (restored.apvts, presets::presets[4]), "B must be saved with the project");
             }
 
@@ -151,13 +154,13 @@ namespace
             beginTest ("Applying a preset is one undo step, including its name");
             {
                 DNAOrbitAudioProcessor processor;
-                presets::apply (processor.apvts, presets::presets[0], &processor.undoManager);
-                presets::apply (processor.apvts, presets::presets[5], &processor.undoManager);
+                presets::apply (processor.apvts, presets::presets[0], &processor.edits);
+                presets::apply (processor.apvts, presets::presets[5], &processor.edits);
                 expect (presets::matchesCurrentState (processor.apvts, presets::presets[5]));
-                processor.undoManager.undo();
+                processor.edits.undo();
                 expect (presets::matchesCurrentState (processor.apvts, presets::presets[0]));
                 expectEquals (presetName (processor.apvts), juce::String (juce::CharPointer_UTF8 (presets::presets[0].name)));
-                processor.undoManager.redo();
+                processor.edits.redo();
                 expect (presets::matchesCurrentState (processor.apvts, presets::presets[5]));
             }
 
@@ -185,7 +188,7 @@ namespace
 
                 DNAOrbitAudioProcessor loaded;
                 loaded.setStateInformation (legacy.getData(), (int) legacy.getSize());
-                expect (! loaded.undoManager.canUndo());
+                expect (! loaded.edits.canUndo());
                 expectWithinAbsoluteError (get (loaded, params::stereoPreserveID), 0.0f, 1.0e-4f);
                 expectWithinAbsoluteError (get (loaded, params::bassAnchorHzID), 20.0f, 1.0e-3f);
             }
@@ -211,6 +214,56 @@ namespace
                 expectEquals (editor->getHeight(), 800);
                 expectEquals ((int) reopened.apvts.state.getChildWithName (params::uiStateNodeID)
                                   .getProperty (params::editorPagePropertyID), 1);
+            }
+
+            beginTest ("Tempo Sync keeps up beyond the Rate knob's own maximum");
+            {
+                // 1/8 bar at 140 BPM in 4/4 is 4.667 Hz; the knob ends at 4.
+                expectWithinAbsoluteError (params::syncedRateHz (140.0, 5), 140.0 / 60.0 / 0.5, 1.0e-6);
+            }
+
+            beginTest ("A small step always moves a knob, even at the bottom of a skewed range");
+            {
+                DNAOrbitAudioProcessor processor;
+                for (const char* id : { params::rateID, params::bassAnchorHzID })
+                {
+                    auto* p = processor.apvts.getParameter (id);
+                    p->setValueNotifyingHost (0.0f);
+                    expectGreaterThan (ui::steppedValue (*p, 0.001f), 0.0f, id);
+                }
+            }
+
+            beginTest ("Saving and loading on another thread while the editor is in use is safe");
+            {
+                DNAOrbitAudioProcessor processor;
+                const std::unique_ptr<juce::AudioProcessorEditor> editor { processor.createEditor() };
+                std::atomic<bool> done { false };
+                std::thread host ([&]
+                {
+                    while (! done)
+                    {
+                        juce::MemoryBlock saved;
+                        processor.getStateInformation (saved);
+                        processor.setStateInformation (saved.getData(), (int) saved.getSize());
+                    }
+                });
+                for (int i = 0; i < 300; ++i)
+                {
+                    editor->setSize (900 + i % 50, 700);
+                    // Dragging a knob must not wait for the host's thread.
+                    auto* mix = processor.apvts.getParameter (params::mixID);
+                    mix->beginChangeGesture();
+                    mix->setValueNotifyingHost ((float) (i % 100) / 100.0f);
+                    mix->endChangeGesture();
+                    if (i % 20 == 0)
+                    {
+                        const juce::ScopedLock lock (processor.stateLock);
+                        ab::toggle (processor.apvts, &processor.edits);
+                    }
+                }
+                done = true;
+                host.join();
+                expectEquals (editor->getHeight(), 700);
             }
 
             beginTest ("Every displayed value can be typed back in");

@@ -6,6 +6,20 @@
 namespace dnaorbit::ui
 {
     /**
+     * The normalised value a relative step away - but at least one interval, or
+     * small steps would be rounded away where a skewed range is densest.
+     */
+    inline float steppedValue (const juce::RangedAudioParameter& parameter, float normalisedStep)
+    {
+        const auto& range = parameter.getNormalisableRange();
+        const float from = parameter.convertFrom0to1 (parameter.getValue());
+        float to = parameter.convertFrom0to1 (juce::jlimit (0.0f, 1.0f, parameter.getValue() + normalisedStep));
+        if (std::abs (to - from) < 0.5f * range.interval)
+            to = juce::jlimit (range.start, range.end, from + std::copysign (range.interval, normalisedStep));
+        return parameter.convertTo0to1 (to);
+    }
+
+    /**
      * A rotary slider bound to one parameter, with the behaviour people expect
      * of a plugin knob: Shift for fine adjustment (also mid-drag, without a
      * jump), double-click or Alt-click to reset, arrow keys, and a right-click
@@ -92,9 +106,7 @@ namespace dnaorbit::ui
             else
                 return false;
 
-            const ScopedDragNotification gesture { *this };
-            setValue (proportionOfLengthToValue (juce::jlimit (0.0, 1.0, valueToProportionOfLength (getValue()) + change)),
-                      juce::sendNotificationSync);
+            stepBy ((float) change);
             return true;
         }
 
@@ -111,6 +123,52 @@ namespace dnaorbit::ui
         }
 
     private:
+        void stepBy (float normalisedStep)
+        {
+            const ScopedDragNotification gesture { *this };
+            setValue (parameter->convertFrom0to1 (steppedValue (*parameter, normalisedStep)), juce::sendNotificationSync);
+        }
+
+        /**
+         * JUCE's own handler steps by the slider's interval, which here is the
+         * display precision: a screen reader would need 10,000 presses to cross
+         * a knob. This one steps by 1% of the travel.
+         */
+        class ValueInterface : public juce::AccessibilityValueInterface
+        {
+        public:
+            explicit ValueInterface (ParamSlider& s) : slider (s) {}
+
+            bool isReadOnly() const override                 { return false; }
+            double getCurrentValue() const override          { return slider.getValue(); }
+            juce::String getCurrentValueAsString() const override { return slider.getTextFromValue (slider.getValue()); }
+            void setValueAsString (const juce::String& text) override { setValue (slider.getValueFromText (text)); }
+            void setValue (double value) override
+            {
+                const ScopedDragNotification gesture { slider };
+                slider.setValue (value, juce::sendNotificationSync);
+            }
+
+            AccessibleValueRange getRange() const override
+            {
+                const double here = slider.valueToProportionOfLength (slider.getValue());
+                const double there = here + (here < 0.99 ? 0.01 : -0.01);
+                return { { slider.getMinimum(), slider.getMaximum() },
+                         juce::jmax (slider.getInterval(), std::abs (slider.proportionOfLengthToValue (there) - slider.getValue())) };
+            }
+
+        private:
+            ParamSlider& slider;
+        };
+
+        std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+        {
+            return std::make_unique<juce::AccessibilityHandler> (
+                *this, juce::AccessibilityRole::slider,
+                juce::AccessibilityActions().addAction (juce::AccessibilityActionType::showMenu, [this] { showContextMenu(); }),
+                juce::AccessibilityHandler::Interfaces { std::make_unique<ValueInterface> (*this) });
+        }
+
         void resetToDefault()
         {
             if (parameter == nullptr)

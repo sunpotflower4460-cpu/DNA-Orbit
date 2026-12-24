@@ -28,7 +28,7 @@ namespace dnaorbit::ui
         }
 
         if (peak > 1.0f)
-            clippedUntilMs = nowMs + 2500.0;
+            clippedUntilMs = holdUntilMs = nowMs + 2500.0; // together: the text shows both
     }
 
     void ReadoutPanel::update (const Data& newData)
@@ -41,6 +41,29 @@ namespace dnaorbit::ui
         left.push (data.peakLeft, now, elapsed);
         right.push (data.peakRight, now, elapsed);
         repaint();
+    }
+
+    juce::String ReadoutPanel::describe() const
+    {
+        const float held = juce::jmax (left.heldDb, right.heldDb);
+        return (data.axisLocked ? jp ("中心軸 固定") : jp ("中心軸 ゆらぎ"))
+             + jp ("、1周 ") + juce::String (data.secondsPerTurn, 2) + jp (" 秒、左右の相関 ") + signedNumber (data.correlation, 2)
+             + jp ("、出力 ") + (held <= meterFloorDb ? jp ("無音") : signedNumber (held, 1) + " dB");
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> ReadoutPanel::createAccessibilityHandler()
+    {
+        // Everything here is painted, so a screen reader needs it as text.
+        struct Text : juce::AccessibilityTextValueInterface
+        {
+            explicit Text (const ReadoutPanel& p) : panel (p) {}
+            bool isReadOnly() const override { return true; }
+            juce::String getCurrentValueAsString() const override { return panel.describe(); }
+            void setValueAsString (const juce::String&) override {}
+            const ReadoutPanel& panel;
+        };
+        return std::make_unique<juce::AccessibilityHandler> (*this, juce::AccessibilityRole::staticText, juce::AccessibilityActions(),
+                                                             juce::AccessibilityHandler::Interfaces { std::make_unique<Text> (*this) });
     }
 
     void ReadoutPanel::paint (juce::Graphics& g)

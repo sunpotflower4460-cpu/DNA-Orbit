@@ -166,7 +166,9 @@ namespace dnaorbit::params
         const double secondsPerCycle = beatsPerCycle * (60.0 / bpm);
         if (secondsPerCycle <= 0.0)
             return rateDefaultHz;
-        return juce::jlimit ((double) rateMinHz, (double) rateMaxHz, 1.0 / secondsPerCycle);
+        // Not the Rate knob's range: clamping to its 4 Hz would quietly drop out
+        // of sync at 1/8 bar above 120 BPM. This only guards against nonsense.
+        return juce::jlimit (0.001, 20.0, 1.0 / secondsPerCycle);
     }
 
     /** "80" rather than "80.00"; one decimal only where there is one to show. */

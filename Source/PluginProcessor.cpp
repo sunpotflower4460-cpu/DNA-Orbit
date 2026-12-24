@@ -35,7 +35,7 @@ DNAOrbitAudioProcessor::DNAOrbitAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, &undoManager, "PARAMETERS", dnaorbit::params::createParameterLayout())
+      apvts (*this, nullptr, "PARAMETERS", dnaorbit::params::createParameterLayout())
 {
     rateHzParam   = apvts.getRawParameterValue (dnaorbit::params::rateID);
     syncParam     = apvts.getRawParameterValue (dnaorbit::params::syncID);
@@ -254,6 +254,7 @@ juce::AudioProcessorEditor* DNAOrbitAudioProcessor::createEditor()
 
 void DNAOrbitAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
+    const juce::ScopedLock lock (stateLock);
     auto state = apvts.copyState();
     state.setProperty (dnaorbit::params::schemaVersionPropertyID,
                         dnaorbit::params::currentStateSchemaVersion, nullptr);
@@ -267,6 +268,8 @@ void DNAOrbitAudioProcessor::setStateInformation (const void* data, int sizeInBy
 
     if (xmlState == nullptr)
         return;
+
+    const juce::ScopedLock lock (stateLock);
 
     if (! xmlState->hasTagName (apvts.state.getType()))
         return;
@@ -305,12 +308,7 @@ void DNAOrbitAudioProcessor::setStateInformation (const void* data, int sizeInBy
             bassAnchor->setValueNotifyingHost (bassAnchor->convertTo0to1 (dnaorbit::params::bassAnchorLegacyHz));
     }
 
-    // Loading is not an edit. copyState() flushes the legacy values above into
-    // the tree now rather than on APVTS's timer, so that clearing really does
-    // leave nothing behind - otherwise the first Ctrl+Z after opening an old
-    // project would "undo" its compatibility settings.
-    apvts.copyState();
-    undoManager.clearUndoHistory();
+    edits.clear(); // loading is not an edit
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

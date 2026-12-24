@@ -1,4 +1,5 @@
 #include <juce_core/juce_core.h>
+#include <complex>
 #include <functional>
 #include "dsp/HelixEngine.h"
 #include "ui/HelixHistory.h"
@@ -157,6 +158,56 @@ namespace
                     }
             }
 
+            beginTest ("Host Lock repeats exactly with Symmetry below 100% too");
+            {
+                auto p = productDefaults();
+                p.symmetry01 = 0.5f;
+                p.phaseMode = 2;
+                p.hostBeatsPerSecond = 2.0;
+                HelixEngine engine;
+                engine.prepare (sr, 512, 2);
+                engine.primeParameters (p);
+                juce::AudioBuffer<float> buffer (2, 512);
+                const auto play = [&] (double fromPpq, int blocks)
+                {
+                    p.hostIsPlaying = true;
+                    for (int block = 0; block < blocks; ++block)
+                    {
+                        p.hostPpqPosition = fromPpq + block * 512.0 / sr * p.hostBeatsPerSecond;
+                        buffer.clear();
+                        engine.setParameters (p);
+                        engine.process (buffer, 2);
+                    }
+                    p.hostIsPlaying = false;
+                    engine.setParameters (p);
+                    return engine.getVisualState().thetaB;
+                };
+                const float first = play (16.0, 300);
+                for (int i = 0; i < 137; ++i) // idle for a while, drifting on
+                {
+                    buffer.clear();
+                    engine.setParameters (p);
+                    engine.process (buffer, 2);
+                }
+                const float second = play (16.0, 300);
+                expectWithinAbsoluteError (orbitmath::shortestAngleDelta (first, second), 0.0, 1.0e-4);
+                // Reaching the same place by another route: play in from earlier.
+                engine.process (buffer, 2);
+                const float third = play (16.0 - 200 * 512.0 / sr * 2.0, 500);
+                expectWithinAbsoluteError (orbitmath::shortestAngleDelta (first, third), 0.0, 1.0e-3);
+            }
+
+            beginTest ("Core has no effect at all under NULL CORE");
+            {
+                auto p = productDefaults();
+                p.mix01 = 1.0f;
+                p.nullCore = true;
+                p.stereoPreserve01 = 0.0f;
+                const double without = sineGainDb (p, 1000.0, 9.4);
+                p.core01 = 1.0f;
+                expectWithinAbsoluteError (sineGainDb (p, 1000.0, 9.4), without, 0.01);
+            }
+
             beginTest ("Host Lock free-runs when the host reports no position");
             {
                 HelixEngine engine;
@@ -238,6 +289,68 @@ namespace
                 expectLessThan (character, steady + 1.0e-3f);
                 expectLessThan (anchor, steady + 1.0e-3f);
                 expectLessThan (jump, steady + 1.0e-3f);
+
+                // Pressing play while a preset change is still crossfading.
+                const float overlapping = roughnessAcross (p, [] (auto& q, int block)
+                {
+                    q.twistMs = block < 50 ? 0.0f : 20.0f;
+                    q.hostIsPlaying = block >= 51;
+                    q.hostPpqPosition = 1.3 + juce::jmax (0, block - 51) * 0.02;
+                });
+                expectLessThan (overlapping, steady + 1.0e-3f);
+            }
+
+            beginTest ("Changing Twist, Depth or Character never sweeps the pitch");
+            {
+                // Sweeping a tap by d ms in t ms transposes by d/t. A phase
+                // comparison cannot tell that from a crossfade, a fast
+                // spectrum can: 20 ms in 50 ms moves 1 kHz to 600 Hz, where
+                // there is nothing otherwise.
+                const auto leakDb = [] (const std::function<void (HelixEngine::Parameters&)>& change)
+                {
+                    constexpr int blockSize = 64;
+                    auto p = productDefaults();
+                    p.mix01 = 1.0f;
+                    p.twistMs = 0.0f;
+                    p.depth01 = 0.0f;
+                    HelixEngine engine;
+                    engine.prepare (sr, blockSize, 2);
+                    engine.primeParameters (p);
+
+                    // Hann-windowed 60 ms DFT at 600 Hz and 1 kHz over the change.
+                    const int start = (int) (0.49 * sr), length = (int) (0.06 * sr);
+                    std::complex<double> off, on;
+                    juce::AudioBuffer<float> buffer (2, blockSize);
+                    for (int position = 0; position < start + length; position += blockSize)
+                    {
+                        for (int n = 0; n < blockSize; ++n)
+                        {
+                            const auto x = (float) (0.5 * std::sin (orbitmath::twoPi * 1000.0 * (position + n) / sr));
+                            buffer.setSample (0, n, x);
+                            buffer.setSample (1, n, x);
+                        }
+                        if (position >= (int) (0.5 * sr))
+                            change (p);
+                        engine.setParameters (p);
+                        engine.process (buffer, 2);
+                        for (int n = 0; n < blockSize; ++n)
+                        {
+                            const int i = position + n - start;
+                            if (i < 0 || i >= length)
+                                continue;
+                            const double y = buffer.getSample (0, n) * (0.5 - 0.5 * std::cos (orbitmath::twoPi * i / length));
+                            off += y * std::polar (1.0, -orbitmath::twoPi * 600.0 * i / sr);
+                            on  += y * std::polar (1.0, -orbitmath::twoPi * 1000.0 * i / sr);
+                        }
+                    }
+                    return 20.0 * std::log10 (std::abs (off) / std::abs (on));
+                };
+
+                const double twist = leakDb ([] (auto& p) { p.twistMs = 20.0f; });
+                const double depth = leakDb ([] (auto& p) { p.depth01 = 1.0f; p.character = 2; });
+                logMessage ("  leak at 600 Hz: twist " + juce::String (twist, 1) + " dB, depth+character " + juce::String (depth, 1) + " dB");
+                expectLessThan (twist, -50.0);
+                expectLessThan (depth, -60.0);
             }
 
             beginTest ("Direction applies in Free mode too, and the visual history follows it");

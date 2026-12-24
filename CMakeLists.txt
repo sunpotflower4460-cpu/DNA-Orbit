@@ -104,6 +104,7 @@ target_sources(DNAOrbit PRIVATE
     Source/Parameters.h
     Source/Presets.h
     Source/AbCompare.h
+    Source/EditHistory.h
     Source/dsp/HelixEngine.cpp
     Source/dsp/HelixEngine.h
     Source/dsp/OrbitMath.h

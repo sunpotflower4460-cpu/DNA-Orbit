@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "EditHistory.h"
 #include "Parameters.h"
 #include "dsp/HelixEngine.h"
 
@@ -60,12 +61,16 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    // Declared before apvts (construction order follows declaration order):
-    // apvts takes a pointer to this so every parameter change becomes a
-    // single undoable transaction, giving the editor's Undo/Redo buttons
-    // host-independent Ctrl+Z/Ctrl+Shift+Z without any extra bookkeeping.
-    juce::UndoManager undoManager;
     juce::AudioProcessorValueTreeState apvts;
+
+    /**
+     * Held by anything that touches apvts.state directly. Hosts may save or
+     * load state on another thread while the editor is reading it.
+     */
+    juce::CriticalSection stateLock;
+
+    /** Undo/redo of the edits made in the editor. Declared after what it refers to. */
+    dnaorbit::EditHistory edits { apvts };
 
     dnaorbit::dsp::HelixEngine& getEngine() noexcept { return engine; }
 

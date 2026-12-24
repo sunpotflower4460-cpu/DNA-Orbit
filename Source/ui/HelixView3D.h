@@ -6,6 +6,7 @@
 
 #include "../dsp/HelixEngine.h"
 #include "HelixHistory.h"
+#include "../EditHistory.h"
 #include "Projection3D.h"
 #include "SphereSprite.h"
 
@@ -37,7 +38,7 @@ namespace dnaorbit::ui
 
         /** Makes the view draggable. The parameters must outlive it. */
         void setControlledParameters (juce::RangedAudioParameter* radius, juce::RangedAudioParameter* depth,
-                                      juce::RangedAudioParameter* rate, juce::UndoManager* undoManager);
+                                      juce::RangedAudioParameter* rate, EditHistory* editHistory);
 
         /** While bypassed the orbit keeps turning, but you are not hearing it. */
         void setBypassed (bool shouldLookBypassed);
@@ -152,7 +153,7 @@ namespace dnaorbit::ui
         juce::RangedAudioParameter* radiusParameter = nullptr;
         juce::RangedAudioParameter* depthParameter = nullptr;
         juce::RangedAudioParameter* rateParameter = nullptr;
-        juce::UndoManager* undo = nullptr;
+        EditHistory* edits = nullptr;
         bool rateIsInert = false, hovering = false, dragging = false;
         juce::Point<float> lastDragPosition;
         float dragRadius = 0.0f, dragDepth = 0.0f;

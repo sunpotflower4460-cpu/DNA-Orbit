@@ -13,7 +13,6 @@ namespace dnaorbit::dsp
         radiusSmoothed.reset (sampleRate, smoothParamSeconds);
         depthSmoothed.reset (sampleRate, smoothParamSeconds);
         symmetrySmoothed.reset (sampleRate, smoothParamSeconds);
-        twistSmoothed.reset (sampleRate, smoothParamSeconds);
         coreSmoothed.reset (sampleRate, smoothParamSeconds);
         mixSmoothed.reset (sampleRate, smoothParamSeconds);
         outputGainSmoothed.reset (sampleRate, smoothParamSeconds);
@@ -24,12 +23,9 @@ namespace dnaorbit::dsp
         softBypassSmoothed.reset (sampleRate, softBypassSeconds);
         monoPreviewSmoothed.reset (sampleRate, softBypassSeconds);
 
-        // Character and Twist-like changes move a delay tap, so they get the
-        // slower ramp: 6ms of travel in 50ms would be a 12% pitch bend.
         const double characterSeconds = 0.12;
         backAttenSmoothed.reset (sampleRate, characterSeconds);
         backCutoffSmoothed.reset (sampleRate, characterSeconds);
-        backDelaySmoothed.reset (sampleRate, characterSeconds);
         bassAnchorHzSmoothed.reset (sampleRate, smoothParamSeconds);
         bassAmountSmoothed.reset (sampleRate, smoothParamSeconds);
 
@@ -54,6 +50,7 @@ namespace dnaorbit::dsp
         // it reaches ~63% of a step change after correlationTimeConstantSeconds.
         corrCoefficient = (float) std::exp (-(double) controlInterval / (correlationTimeConstantSeconds * sampleRate));
         hostLockDecay = std::exp (-(double) controlInterval / (hostLockTimeConstantSeconds * sampleRate));
+        hostDriftDecay = std::exp (-(double) controlInterval / (hostDriftTimeConstantSeconds * sampleRate));
         ghostTotal = juce::jmax (1, (int) std::round (jumpCrossfadeSeconds * sampleRate));
 
         isPrepared = true;
@@ -71,11 +68,12 @@ namespace dnaorbit::dsp
         wasHostPlaying = false;
         hostLockActive = false;
         hostTheta = 0.0;
+        hostTurns = 0.0;
         hostIncrement = 0.0;
         intervalStepA = 0.0;
         intervalStepPhi = 0.0;
         samplesLeftInInterval = 0;
-        ghostRemaining = 0;
+        ghostRemaining = olderGhostRemaining = 0;
         controlsPrimed = false;
 
         lowPassA.reset();
@@ -88,7 +86,7 @@ namespace dnaorbit::dsp
         radiusSmoothed.setCurrentAndTargetValue (radiusSmoothed.getCurrentValue());
         depthSmoothed.setCurrentAndTargetValue (depthSmoothed.getCurrentValue());
         symmetrySmoothed.setCurrentAndTargetValue (symmetrySmoothed.getCurrentValue());
-        twistSmoothed.setCurrentAndTargetValue (twistSmoothed.getCurrentValue());
+        delays = delaysWanted;
         coreSmoothed.setCurrentAndTargetValue (coreSmoothed.getCurrentValue());
         mixSmoothed.setCurrentAndTargetValue (mixSmoothed.getCurrentValue());
         outputGainSmoothed.setCurrentAndTargetValue (outputGainSmoothed.getCurrentValue());
@@ -98,7 +96,7 @@ namespace dnaorbit::dsp
         stereoPreserveSmoothed.setCurrentAndTargetValue (stereoPreserveSmoothed.getCurrentValue());
         softBypassSmoothed.setCurrentAndTargetValue (softBypassSmoothed.getCurrentValue());
         monoPreviewSmoothed.setCurrentAndTargetValue (monoPreviewSmoothed.getCurrentValue());
-        for (auto* smoother : { &backAttenSmoothed, &backCutoffSmoothed, &backDelaySmoothed,
+        for (auto* smoother : { &backAttenSmoothed, &backCutoffSmoothed,
                                 &bassAnchorHzSmoothed, &bassAmountSmoothed })
             smoother->setCurrentAndTargetValue (smoother->getCurrentValue());
 
@@ -206,6 +204,10 @@ namespace dnaorbit::dsp
             default: break;                                                                  // Natural
         }
 
+        // The orbit moves the delays by itself; only the settings behind that
+        // movement are followed here (see followDelaySettings()).
+        delaysWanted = { std::clamp (twistMs, 0.0f, 20.0f), backDelayMs * std::clamp (depth01, 0.0f, 1.0f) };
+
         // Host transport, read once per block.
         currentPhaseMode = juce::jlimit (0, 2, p.phaseMode);
         currentStartPhaseDeg = std::isfinite (p.startPhaseDeg) ? p.startPhaseDeg : 0.0f;
@@ -235,7 +237,7 @@ namespace dnaorbit::dsp
             radiusSmoothed.setCurrentAndTargetValue (radius01);
             depthSmoothed.setCurrentAndTargetValue (depth01);
             symmetrySmoothed.setCurrentAndTargetValue (symmetry01);
-            twistSmoothed.setCurrentAndTargetValue (twistMs);
+            delays = delaysWanted;
             coreSmoothed.setCurrentAndTargetValue (core01);
             mixSmoothed.setCurrentAndTargetValue (mix01);
             outputGainSmoothed.setCurrentAndTargetValue (outputGain);
@@ -245,7 +247,6 @@ namespace dnaorbit::dsp
             monoPreviewSmoothed.setCurrentAndTargetValue (monoPreviewAmount);
             backAttenSmoothed.setCurrentAndTargetValue (backAttenDb);
             backCutoffSmoothed.setCurrentAndTargetValue (backCutoffHz);
-            backDelaySmoothed.setCurrentAndTargetValue (backDelayMs);
             bassAmountSmoothed.setCurrentAndTargetValue (bassEngaged ? 1.0f : 0.0f);
             controlsPrimed = false;
         }
@@ -256,7 +257,6 @@ namespace dnaorbit::dsp
             radiusSmoothed.setTargetValue (radius01);
             depthSmoothed.setTargetValue (depth01);
             symmetrySmoothed.setTargetValue (symmetry01);
-            twistSmoothed.setTargetValue (twistMs);
             coreSmoothed.setTargetValue (core01);
             mixSmoothed.setTargetValue (mix01);
             outputGainSmoothed.setTargetValue (outputGain);
@@ -266,7 +266,6 @@ namespace dnaorbit::dsp
             monoPreviewSmoothed.setTargetValue (monoPreviewAmount);
             backAttenSmoothed.setTargetValue (backAttenDb);
             backCutoffSmoothed.setTargetValue (backCutoffHz);
-            backDelaySmoothed.setTargetValue (backDelayMs);
             bassAmountSmoothed.setTargetValue (bassEngaged ? 1.0f : 0.0f);
         }
 
@@ -278,7 +277,6 @@ namespace dnaorbit::dsp
         geometry.radius       = radiusSmoothed.skip (samplesToAdvance);
         geometry.depth        = depthSmoothed.skip (samplesToAdvance);
         geometry.symmetry     = symmetrySmoothed.skip (samplesToAdvance);
-        geometry.twistMs      = twistSmoothed.skip (samplesToAdvance);
         geometry.core         = coreSmoothed.skip (samplesToAdvance);
         geometry.mix          = mixSmoothed.skip (samplesToAdvance);
         geometry.output       = outputGainSmoothed.skip (samplesToAdvance);
@@ -290,7 +288,6 @@ namespace dnaorbit::dsp
         geometry.bass         = bassAmountSmoothed.skip (samplesToAdvance);
         geometry.backAttenDb  = backAttenSmoothed.skip (samplesToAdvance);
         geometry.backCutoffHz = backCutoffSmoothed.skip (samplesToAdvance);
-        geometry.backDelayMs  = backDelaySmoothed.skip (samplesToAdvance);
         rateHzSmoothed.skip (samplesToAdvance);
 
         const float bassHz = bassAnchorHzSmoothed.skip (samplesToAdvance);
@@ -307,16 +304,18 @@ namespace dnaorbit::dsp
         const auto& g = geometry;
 
         // --- Strand positions: depth cues and pan ---------------------------------
-        const auto backA = (float) orbitmath::backAmount (thetaA) * g.depth;
-        const auto backB = (float) orbitmath::backAmount (thetaB) * g.depth;
+        const auto behindA = (float) orbitmath::backAmount (thetaA);
+        const auto behindB = (float) orbitmath::backAmount (thetaB);
+        const float backA = behindA * g.depth;
+        const float backB = behindB * g.depth;
 
         c[backGainA] = dbToGain (-g.backAttenDb * backA);
         c[backGainB] = dbToGain (-g.backAttenDb * backB);
         c[coefficientA] = lowPassA.coefficientFor (frontCutoffHz + (g.backCutoffHz - frontCutoffHz) * backA);
         c[coefficientB] = lowPassB.coefficientFor (frontCutoffHz + (g.backCutoffHz - frontCutoffHz) * backB);
 
-        const float delayMsA = g.backDelayMs * backA;
-        const float delayMsB = g.backDelayMs * backB + g.twistMs;
+        const float delayMsA = delays.backMs * behindA;
+        const float delayMsB = delays.backMs * behindB + delays.twistMs;
         const float samplesPerMs = 0.001f * (float) sampleRate;
         c[delaySamplesA] = delayMsA * samplesPerMs;
         c[delaySamplesB] = delayMsB * samplesPerMs;
@@ -345,12 +344,15 @@ namespace dnaorbit::dsp
         const float cAC = coherence (delayMsA);
         const float cBC = coherence (delayMsB);
 
+        // NULL CORE takes the Core signal out again, so it must not count here.
+        const float core = g.core * (1.0f - g.nullCore);
+
         const auto channelPower = [&] (double panGainA, double panGainB)
         {
             const float a = strandGain * c[backGainA] * (float) panGainA;
             const float b = strandGain * c[backGainB] * (float) panGainB;
-            return a * a + b * b + g.core * g.core
-                 + 2.0f * (a * b * cAB + a * g.core * cAC + b * g.core * cBC);
+            return a * a + b * b + core * core
+                 + 2.0f * (a * b * cAB + a * core * cAC + b * core * cBC);
         };
 
         // Reference: a coherent unit input has dry power 1^2 + 1^2 = 2 across the pair.
@@ -430,13 +432,29 @@ namespace dnaorbit::dsp
         numAccumulated = 0;
     }
 
-    void HelixEngine::jumpOrbitTo (double newThetaA) noexcept
+    /**
+     * Where the song position puts strand B. With Symmetry below 100% it turns
+     * at a slightly different rate; deriving that drift from the position too
+     * makes every pass and every bounce identical, not just strand A's part.
+     */
+    double HelixEngine::hostThetaB() const noexcept
+    {
+        const double symmetry = (double) symmetrySmoothed.getCurrentValue();
+        const double drift = symmetry < symmetryLockThreshold
+                           ? orbitmath::rateDifferenceFactor (symmetry, maxRateDifference) : 0.0;
+        const double turns = hostTurns * (1.0 + drift);
+        return orbitmath::wrapTwoPi ((turns - std::floor (turns)) * orbitmath::twoPi + orbitmath::pi);
+    }
+
+    void HelixEngine::jumpOrbitTo (double newThetaA, double newThetaB) noexcept
     {
         const double delta = orbitmath::shortestAngleDelta (thetaA, newThetaA);
 
         thetaA = orbitmath::wrapTwoPi (newThetaA);
         phaseAccumA = std::fmod (phaseAccumA + delta, phaseModulus);
-        thetaB = orbitmath::wrapTwoPi (symmetryLocked ? thetaA + orbitmath::pi : thetaB + delta);
+        const double deltaB = orbitmath::shortestAngleDelta (thetaB, newThetaB);
+        thetaB = orbitmath::wrapTwoPi (newThetaB);
+        resyncSamplesRemaining = 0;
 
         // Any interval in progress was heading for the old position.
         samplesLeftInInterval = 0;
@@ -447,21 +465,52 @@ namespace dnaorbit::dsp
         // starts - there is nothing to click, so switch hard. That makes the
         // very first sample of a bounce independent of where the orbit
         // happened to be idling beforehand.
-        const bool audible = controlsPrimed && corrWetPowState > 1.0e-9f && std::abs (delta) > 1.0e-6;
+        const bool audible = controlsPrimed && corrWetPowState > 1.0e-9f
+                          && std::max (std::abs (delta), std::abs (deltaB)) > 1.0e-6;
         if (! audible)
         {
             controlsPrimed = false;
-            ghostRemaining = 0;
+            ghostRemaining = olderGhostRemaining = 0;
             return;
         }
 
+        beginGhostCrossfade();
+    }
+
+    void HelixEngine::beginGhostCrossfade() noexcept
+    {
+        olderGhost = ghost;
+        olderGhostRemaining = ghostRemaining;
         ghost = current;
         ghostRemaining = ghostTotal;
 
         // Only the orbit's own controls jump (under the ghost's crossfade);
-        // everything else, e.g. a Mix ramp, carries on from where it is.
+        // everything else, e.g. a Mix ramp, carries on from where it is. Core
+        // is included because the wet makeup depends on the delays.
         const auto fresh = computeControls();
-        std::copy (fresh.begin(), fresh.begin() + (int) coreGain, current.begin());
+        std::copy (fresh.begin(), fresh.begin() + (int) coreGain + 1, current.begin());
+    }
+
+    void HelixEngine::followDelaySettings() noexcept
+    {
+        const float twistError = delaysWanted.twistMs - delays.twistMs;
+        const float backError  = delaysWanted.backMs - delays.backMs;
+
+        if (std::max (std::abs (twistError), std::abs (backError)) > delayJumpThresholdMs)
+        {
+            // While an earlier crossfade is still running, hold still; the
+            // next one then covers everything that changed meanwhile.
+            if (ghostRemaining == 0)
+            {
+                delays = delaysWanted;
+                beginGhostCrossfade();
+            }
+            return;
+        }
+
+        const float glide = delayGlideMsPerSecond * (float) controlInterval / (float) sampleRate;
+        delays.twistMs += std::clamp (twistError, -glide, glide);
+        delays.backMs  += std::clamp (backError, -glide, glide);
     }
 
     void HelixEngine::beginBlockTransport() noexcept
@@ -475,8 +524,8 @@ namespace dnaorbit::dsp
         if (currentPhaseMode == 1 && playbackStarted) // Retrigger
         {
             symmetryLocked = true;
-            resyncSamplesRemaining = 0;
-            jumpOrbitTo (direction * (double) currentStartPhaseDeg * orbitmath::pi / 180.0);
+            const double start = direction * (double) currentStartPhaseDeg * orbitmath::pi / 180.0;
+            jumpOrbitTo (start, start + orbitmath::pi);
         }
         else if (hostLockActive)
         {
@@ -492,12 +541,15 @@ namespace dnaorbit::dsp
             // thetaA describes the end of the interval in progress, which may
             // reach into this block, so compare like with like.
             hostTheta = blockStartTheta + hostIncrement * (double) samplesLeftInInterval;
+            hostTurns = cycles + hostIncrement * (double) samplesLeftInInterval / orbitmath::twoPi;
             const double error = std::abs (orbitmath::shortestAngleDelta (thetaA, hostTheta));
 
-            if (playbackStarted || (error > jumpThreshold && ghostRemaining == 0))
+            if (playbackStarted || (error > jumpThreshold && olderGhostRemaining == 0))
             {
-                jumpOrbitTo (blockStartTheta);
                 hostTheta = blockStartTheta;
+                hostTurns = cycles;
+                symmetryLocked = symmetrySmoothed.getCurrentValue() >= (float) symmetryLockThreshold;
+                jumpOrbitTo (blockStartTheta, hostThetaB());
             }
         }
     }
@@ -512,6 +564,15 @@ namespace dnaorbit::dsp
             symmetryLocked = false;
             resyncSamplesRemaining = 0; // force a fresh error capture next time we relock
             const double diff = orbitmath::rateDifferenceFactor ((double) geometry.symmetry, maxRateDifference);
+            if (hostLockActive)
+            {
+                // The drift belongs to the song position. Turning Symmetry
+                // mid-song moves that target a long way, so approach it slowly
+                // enough not to bend the pitch.
+                thetaB = orbitmath::wrapTwoPi (thetaB + orbitStep * (1.0 + diff)
+                                               + orbitmath::shortestAngleDelta (thetaB, hostThetaB()) * (1.0 - hostDriftDecay));
+                return;
+            }
             thetaB = orbitmath::wrapTwoPi (thetaB + orbitStep * (1.0 + diff) + sharedStep);
             return;
         }
@@ -555,6 +616,7 @@ namespace dnaorbit::dsp
             controlsPrimed = true;
         }
 
+        followDelaySettings();
         readSmoothers (controlInterval);
 
         // --- Orbit angles at the end of this interval ------------------------------
@@ -567,7 +629,6 @@ namespace dnaorbit::dsp
             // host's block size.
             orbitStep = hostIncrement * (double) controlInterval;
             correction = orbitmath::shortestAngleDelta (thetaA, hostTheta) * (1.0 - hostLockDecay);
-            hostTheta += orbitStep;
         }
         else
         {
@@ -579,6 +640,11 @@ namespace dnaorbit::dsp
         thetaA = orbitmath::wrapTwoPi (thetaA + orbitStep + correction);
         phaseAccumA = std::fmod (phaseAccumA + orbitStep + correction, phaseModulus);
         advanceStrandB (orbitStep, correction);
+        if (hostLockActive)
+        {
+            hostTheta += orbitStep;
+            hostTurns += orbitStep / orbitmath::twoPi;
+        }
 
         intervalStepA = orbitStep + correction;
         intervalStepPhi = orbitmath::shortestAngleDelta (phiBefore, thetaB - thetaA);
@@ -629,14 +695,24 @@ namespace dnaorbit::dsp
             // --- Strands ---------------------------------------------------------
             float gainA = c[backGainA], gainB = c[backGainB];
             float poleA = c[coefficientA], poleB = c[coefficientB];
-            float ghostMix = 0.0f;
+            float core = c[coreGain];
+            float ghostMix = 0.0f, olderMix = 0.0f;
             if (ghostRemaining > 0)
             {
                 ghostMix = (float) --ghostRemaining / (float) ghostTotal;
-                gainA += (ghost[backGainA] - gainA) * ghostMix;
-                gainB += (ghost[backGainB] - gainB) * ghostMix;
-                poleA += (ghost[coefficientA] - poleA) * ghostMix;
-                poleB += (ghost[coefficientB] - poleB) * ghostMix;
+                if (olderGhostRemaining > 0)
+                    olderMix = (float) --olderGhostRemaining / (float) ghostTotal;
+
+                const auto fade = [&] (float& value, Control index)
+                {
+                    const float old = ghost[index] + (olderGhost[index] - ghost[index]) * olderMix;
+                    value += (old - value) * ghostMix;
+                };
+                fade (gainA, backGainA);
+                fade (gainB, backGainB);
+                fade (poleA, coefficientA);
+                fade (poleB, coefficientB);
+                fade (core, coreGain);
             }
 
             lowPassA.setCoefficient (poleA);
@@ -651,15 +727,30 @@ namespace dnaorbit::dsp
 
             if (ghostMix > 0.0f)
             {
-                const float oldA = delayA.read (ghost[delaySamplesA]);
-                const float oldB = delayB.read (ghost[delaySamplesB]);
-                wetL += (oldA * ghost[strandAToL] + oldB * ghost[strandBToL] - wetL) * ghostMix;
-                wetR += (oldA * ghost[strandAToR] + oldB * ghost[strandBToR] - wetR) * ghostMix;
+                const auto readFrame = [&] (const ControlFrame& frame, float& left, float& right)
+                {
+                    const float tapA = delayA.read (frame[delaySamplesA]);
+                    const float tapB = delayB.read (frame[delaySamplesB]);
+                    left  = tapA * frame[strandAToL] + tapB * frame[strandBToL];
+                    right = tapA * frame[strandAToR] + tapB * frame[strandBToR];
+                };
+
+                float oldL, oldR;
+                readFrame (ghost, oldL, oldR);
+                if (olderMix > 0.0f)
+                {
+                    float olderL, olderR;
+                    readFrame (olderGhost, olderL, olderR);
+                    oldL += (olderL - oldL) * olderMix;
+                    oldR += (olderR - oldR) * olderMix;
+                }
+                wetL += (oldL - wetL) * ghostMix;
+                wetR += (oldR - wetR) * ghostMix;
             }
 
             // --- Core, bed, anchored bass, then NULL CORE over the whole Wet ------
-            wetL += mid * c[coreGain] + bed + lowL;
-            wetR += mid * c[coreGain] - bed + lowR;
+            wetL += mid * core + bed + lowL;
+            wetR += mid * core - bed + lowR;
 
             const float removedMid = 0.5f * (wetL + wetR) * c[nullCoreControl];
             wetL -= removedMid;
