@@ -67,12 +67,29 @@ void DNAOrbitAudioProcessorEditor::AbButton::paintButton (juce::Graphics& g, boo
     }
 }
 
+void DNAOrbitAudioProcessorEditor::FoldButton::paintButton (juce::Graphics& g, bool isHighlighted, bool isDown)
+{
+    getLookAndFeel().drawButtonBackground (g, *this, DnaLookAndFeel::controlColour(), isHighlighted, isDown);
+
+    const auto area = getLocalBounds().toFloat();
+    juce::Path triangle;
+    triangle.addTriangle (-4.0f, -2.5f, 4.0f, -2.5f, 0.0f, 3.5f); // points down: open
+    if (! getToggleState())
+        triangle.applyTransform (juce::AffineTransform::rotation (-juce::MathConstants<float>::halfPi));
+    g.setColour (DnaLookAndFeel::strandAColour());
+    g.fillPath (triangle, juce::AffineTransform::translation (15.0f, area.getCentreY()));
+
+    g.setColour (DnaLookAndFeel::textColour());
+    g.setFont (DnaLookAndFeel::uiFont (13.0f, true));
+    g.drawText (getButtonText(), area.withTrimmedLeft (27.0f), juce::Justification::centredLeft);
+}
+
 // --- Construction --------------------------------------------------------------------
 
 DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcessor& p)
     : AudioProcessorEditor (&p),
       processorRef (p),
-      helixView (p.getEngine()),
+      helixView (p.getEngine(), [&p] { return p.currentGeometry(); }),
       previousPresetButton (jp ("前のプリセット"), chevron (false)),
       nextPresetButton (jp ("次のプリセット"), chevron (true)),
       undoButton (jp ("元に戻す"), undoArrow (false)),
@@ -82,43 +99,29 @@ DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcess
 
     setUpHeader();
 
-    helixView.setTitle (jp ("軌道の3D表示"));
-    helixView.setTooltip (jp ("2つの音像がたどった軌跡です。上端がいま、下へ行くほど過去。中央の線は2つの中点です。\n")
-                          + jp ("左右ドラッグで広がり、上下ドラッグで立体感、ホイールで速さが変わります。")
-                          + jp ("Shiftで微調整、ダブルクリックで広がりと立体感が初期値に戻ります。"));
-    helixView.setControlledParameters (p.apvts.getParameter (params::radiusID), p.apvts.getParameter (params::depthID),
+    helixView.setTitle (jp ("DNAの3D表示"));
+    helixView.setTooltip (jp ("いま音が通っているDNAです。音の計算と同じ寸法で描いています。\n")
+                          + jp ("中央の丸があなたの頭。左の音と右の音が、それぞれの鎖に乗って反対向きに走り、")
+                          + jp ("光っている粒(リン酸)から音が出ています。右下は、頭の位置での断面です。\n")
+                          + jp ("上下ドラッグで大きさ、左右ドラッグで鎖での残り、ホイールで速さが変わります。")
+                          + jp ("Shiftで微調整、ダブルクリックで初期値に戻ります。"));
+    helixView.setControlledParameters (p.apvts.getParameter (params::sizeID), p.apvts.getParameter (params::trailID),
                                        p.apvts.getParameter (params::rateID), &p.edits);
     addAndMakeVisible (helixView);
 
     readouts.setTitle (jp ("いまの状態"));
-    readouts.setTooltip (jp ("中心軸: 2つの音像の中点。固定なら常に0です。\n")
+    readouts.setTooltip (jp ("2本の開き: 頭の位置で、2本の鎖が左右にどれだけ離れているかです。らせんなので、1周で2回開きます。\n")
                          + jp ("左右の相関: +1でモノラル、0で左右が無関係、マイナスはモノラルにすると音が痩せる状態です。\n")
                          + jp ("出力: ピーク値。0dBを超えると、書き出しや後段で歪むことがあります。"));
     addAndMakeVisible (readouts);
-
-    basicTabButton.setButtonText (jp ("基本"));
-    detailTabButton.setButtonText (jp ("詳細"));
-    basicTabButton.onClick  = [this] { showPage (0); };
-    detailTabButton.onClick = [this] { showPage (1); };
-    for (auto* button : { &basicTabButton, &detailTabButton })
-        addAndMakeVisible (*button);
 
     transportStatusLabel.setFont (DnaLookAndFeel::uiFont (12.0f));
     transportStatusLabel.setJustificationType (juce::Justification::centredRight);
     transportStatusLabel.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (transportStatusLabel);
 
-    setUpBasicPage();
-    setUpDetailPage();
-
-    warningLabel.setText (jp ("NULL CORE — モノラルにするとエフェクト音が消えます"), juce::dontSendNotification);
-    warningLabel.setFont (DnaLookAndFeel::uiFont (12.0f, true));
-    warningLabel.setColour (juce::Label::textColourId, DnaLookAndFeel::warningColour());
-    warningLabel.setColour (juce::Label::backgroundColourId, DnaLookAndFeel::panelColour().withAlpha (0.9f));
-    warningLabel.setColour (juce::Label::outlineColourId, DnaLookAndFeel::warningColour().withAlpha (0.6f));
-    warningLabel.setJustificationType (juce::Justification::centred);
-    warningLabel.setInterceptsMouseClicks (false, false);
-    addChildComponent (warningLabel);
+    setUpMainControls();
+    setUpFoldout();
 
     // Clicks must not take the keyboard away from the host, whose space bar
     // would otherwise press whichever button was clicked last. Tab still works.
@@ -132,11 +135,11 @@ DNAOrbitAudioProcessorEditor::DNAOrbitAudioProcessorEditor (DNAOrbitAudioProcess
     const int savedWidth  = uiStateTree().getProperty (params::editorWidthPropertyID, defaultWidth);
     const int savedHeight = uiStateTree().getProperty (params::editorHeightPropertyID, defaultHeight);
 
-    showPage (uiStateTree().getProperty (params::editorPagePropertyID, 0));
+    showFoldout ((int) uiStateTree().getProperty (params::editorPagePropertyID, 0) == 1);
 
     setResizable (true, true);
-    setResizeLimits (minWidth, minHeight, maxWidth, maxHeight);
-    setSize (juce::jlimit (minWidth, maxWidth, savedWidth), juce::jlimit (minHeight, maxHeight, savedHeight));
+    setSize (juce::jlimit (minWidth, maxWidth, savedWidth),
+             juce::jlimit (unfolded ? minHeightUnfolded : minHeight, maxHeight, savedHeight));
 
     // For the undo shortcuts: unhandled key presses bubble up to here.
     setWantsKeyboardFocus (true);
@@ -161,7 +164,8 @@ void DNAOrbitAudioProcessorEditor::setUpHeader()
     titleLabel.setFont (DnaLookAndFeel::uiFont (19.0f, true));
     titleLabel.setBorderSize ({});
     titleLabel.setTooltip (jp ("DNA Orbit ") + juce::String (JucePlugin_VersionString)
-                           + jp ("\n2つの音像が、中心軸の反対側を回り続けます。"));
+                           + jp ("\n音がDNAの中を通ると、どう聴こえるか。本物の寸法比から計算しています。\n")
+                           + jp ("頭部の測定データ: B. Gardner, K. Martin, MIT Media Lab (1994)"));
     addAndMakeVisible (titleLabel);
 
     // --- Presets ---------------------------------------------------------------------
@@ -258,77 +262,96 @@ void DNAOrbitAudioProcessorEditor::setUpHeader()
                              + jp ("対応ホストでは、ホスト側のバイパスボタンと連動します。"));
 }
 
-void DNAOrbitAudioProcessorEditor::setUpBasicPage()
+void DNAOrbitAudioProcessorEditor::setUpMainControls()
 {
-    setUpKnob (rateKnob, params::rateID, jp ("速さ"), jp ("1周する時間"),
-               jp ("音像が中心軸を1周するのにかかる時間です。ゆっくりだと自然、速いと目立ちます。"));
-    setUpKnob (radiusKnob, params::radiusID, jp ("広がり"), jp ("左右の幅"),
-               jp ("2つの音像が左右へどれだけ離れるかです。0%で中央、100%で最大の広がり。"));
-    setUpKnob (depthKnob, params::depthID, jp ("立体感"), jp ("前後の奥行き"),
-               jp ("前後方向の奥行き感です。0%だと左右の往復だけ、上げると円を描くように聞こえます。"));
-    setUpKnob (mixKnob, params::mixID, jp ("効果量"), jp ("原音とのブレンド"),
-               jp ("エフェクト音の量です。0%で原音そのまま。30〜60%が使いやすい範囲です。"));
-}
-
-void DNAOrbitAudioProcessorEditor::setUpDetailPage()
-{
-    const auto setUpHeading = [this] (juce::Label& label, const juce::String& text)
-    {
-        label.setText (text, juce::dontSendNotification);
-        label.setFont (DnaLookAndFeel::uiFont (12.0f, true));
-        label.setColour (juce::Label::textColourId, DnaLookAndFeel::strandAColour());
-        label.setBorderSize ({});
-        addAndMakeVisible (label);
-    };
-    setUpHeading (motionHeading, jp ("動き"));
-    setUpHeading (spaceHeading, jp ("空間と音色"));
-    setUpHeading (mixHeading, jp ("ミックス"));
-
-    // --- Motion --------------------------------------------------------------------------
-    setUpToggle (syncButton, syncAttachment, params::syncID, jp ("テンポ同期"),
-                 jp ("ホストのテンポに合わせて回ります。テンポが取得できない場合は「速さ」の値で動きます。"));
-    setUpChoice (division, params::divisionID, jp ("1周"),
-                 { jp ("4小節"), jp ("2小節"), jp ("1小節"), jp ("1/2小節"), jp ("1/4小節"), jp ("1/8小節") },
-                 jp ("テンポ同期・ホスト同期のとき、どれだけの長さで1周するかです。"));
-    setUpChoice (phaseMode, params::phaseModeID, jp ("位相"),
-                 { jp ("フリー"), jp ("リトリガー"), jp ("ホスト同期") },
-                 jp ("フリー: 自由に回り続けます。\nリトリガー: 再生を始めるたびに開始位相へ戻ります。\n")
-                 + jp ("ホスト同期: 曲の再生位置から位置が決まるので、何度再生しても、書き出しても同じ動きになります。"));
-    setUpChoice (direction, params::directionID, jp ("方向"), { jp ("時計回り"), jp ("反時計回り") },
-                 jp ("上から見た回転の向きです。"));
-    setUpKnob (symmetryKnob, params::symmetryID, jp ("対称性"), jp ("中心の固定"),
-               jp ("100%で2つの音像が正確に反対側を保ち、中心が完全に固定されます。")
-               + jp ("下げるとBの速度がわずかに変わり、中心が生き物のように漂い始めます。"));
-    setUpKnob (startPhaseKnob, params::startPhaseID, jp ("開始位相"), jp ("基準の角度"),
-               jp ("リトリガーで戻る角度、およびホスト同期の基準となる角度です。フリーのときは音に影響しません。"));
-
-    // --- Space ---------------------------------------------------------------------------
-    setUpKnob (stereoPreserveKnob, params::stereoPreserveID, jp ("ステレオ保持"), jp ("元の広がり"),
-               jp ("エフェクト音に元のステレオ感をどれだけ残すかです。0%は中央成分のみ、")
-               + jp ("100%で元の左右の広がりがそのまま加わります。逆位相の素材でも音が消えにくくなります。"));
-    setUpKnob (twistKnob, params::twistID, jp ("ねじれ"), jp ("2本の時間差"),
-               jp ("2本の音像に与える微小な時間差です。2本を区別しやすくします。極性反転ではありません。"));
-    setUpKnob (bassAnchorKnob, params::bassAnchorHzID, jp ("低音アンカー"), jp ("低域を固定"),
-               jp ("設定した周波数より下の低音は回さず、元の定位のまま残します。Offで無効。")
-               + jp ("キックやベースの中心が動いて不安定に感じるときに上げてください。"));
-    setUpChoice (character, params::characterID, jp ("音色"),
-                 { jp ("ナチュラル"), jp ("ビビッド"), jp ("ディープ") },
-                 jp ("背後に回ったときの音の変化の強さです。ビビッド、ディープと進むほど、背後で暗く、揺れが大きくなります。"));
-
-    // --- Mix ------------------------------------------------------------------------------
-    setUpKnob (coreKnob, params::coreID, jp ("中心の芯"), jp ("中央に残す音"),
-               jp ("中心軸に元の音をどれだけ残すかです。0%で中心が空洞、上げると中央に芯が現れます。"));
+    setUpKnob (rateKnob, params::rateID, jp ("速さ"), jp ("1巻きを通り抜ける時間"),
+               jp ("DNAの1巻き分を通り抜けるのにかかる時間です。その間に、2本の鎖は2回開いて2回閉じます。"));
+    setUpKnob (sizeKnob, params::sizeID, jp ("DNAの大きさ"), jp ("鎖までの距離"),
+               jp ("DNAを何メートルの大きさに拡大するかです。本物の半径は約1ナノメートルで、そのままでは音と関わりません。\n")
+               + jp ("小さいと鎖が耳元に近づき、大きいと遠くから包まれます。2本の太さの比や巻き方は変わりません。"));
+    setUpKnob (trailKnob, params::trailID, jp ("鎖での残り"), jp ("音が消えるまでの長さ"),
+               jp ("音が鎖を何巻き分走ったら消えるか(60dB下がるか)です。短いと2本がくっきりし、開閉が分かりやすくなります。")
+               + jp ("長いと、離れた場所からの音が重なって響きが増えます。\n実測値がないため、耳で決めるつまみです。"));
     setUpKnob (outputKnob, params::outputID, jp ("出力"), jp ("最終音量"), jp ("最終的な出力音量です。"));
     if (const auto* output = processorRef.apvts.getParameter (params::outputID))
         outputKnob.slider.getProperties().set (DnaLookAndFeel::arcOriginProperty, output->convertTo0to1 (0.0f));
+}
 
-    setUpToggle (autoGainButton, autoGainAttachment, params::autoGainID, jp ("音量補正"),
-                 jp ("エフェクト音の音量を原音に自動で合わせます。")
-                 + jp ("オンなら「効果量」を動かしても体感音量がほとんど変わらず、公平に比較できます。"));
-    setUpToggle (nullCoreButton, nullCoreAttachment, params::nullCoreID, "NULL CORE",
-                 jp ("実験モード。エフェクト音の中央成分を取り除きます。")
-                 + jp ("モノラルにまとめるとエフェクト音が消えます。通常は切っておいてください。"));
-    nullCoreButton.setColour (juce::ToggleButton::tickColourId, DnaLookAndFeel::warningColour());
+void DNAOrbitAudioProcessorEditor::setUpFoldout()
+{
+    foldButton.setButtonText (jp ("くわしく調整"));
+    foldButton.setTooltip (jp ("DNAの形、音の通り道、聴き方、動き方を細かく変えられます。"));
+    foldButton.onClick = [this] { setUnfolded (! unfolded); };
+    addAndMakeVisible (foldButton);
+
+    realShapeButton.setButtonText (jp ("本物の値に戻す"));
+    realShapeButton.setTooltip (jp ("開き角、塩基対の数と間隔、巻く向き、鎖の中の速さを、本物のDNAで測られた値に戻します。\n")
+                                + jp ("速さや大きさなど、本物に答えがないものは変わりません。"));
+    realShapeButton.onClick = [this]
+    {
+        const juce::ScopedLock lock (processorRef.stateLock);
+        realdna::restore (processorRef.apvts, &processorRef.edits);
+        timerCallback();
+    };
+    addAndMakeVisible (realShapeButton);
+
+    const char* names[] = { "DNAの形", "音の通り道", "聴き方", "動き" };
+    for (std::size_t i = 0; i < headings.size(); ++i)
+    {
+        headings[i].setText (jp (names[i]), juce::dontSendNotification);
+        headings[i].setFont (DnaLookAndFeel::uiFont (12.0f, true));
+        headings[i].setColour (juce::Label::textColourId, DnaLookAndFeel::strandAColour());
+        headings[i].setBorderSize ({});
+        addAndMakeVisible (headings[i]);
+    }
+
+    // --- Shape -----------------------------------------------------------------------------
+    setUpKnob (strandAngleKnob, params::strandAngleID, jp ("2本の開き角"), jp ("本物は144°"),
+               jp ("向かい合う2本の鎖が、軸のまわりで何度離れているかです。本物は真向かい(180°)ではなく、")
+               + jp ("このずれが広い溝と狭い溝を作ります。180°にすると左右対称のらせんになります。"));
+    setUpKnob (pairsPerTurnKnob, params::pairsPerTurnID, jp ("1巻きの塩基対"), jp ("本物は10.5"),
+               jp ("1周するあいだに並ぶ塩基対の数です。少ないほど急に巻きます。"));
+    setUpKnob (riseKnob, params::riseID, jp ("塩基対の間隔"), jp ("本物は3.32Å"),
+               jp ("塩基対1つごとの、軸方向の間隔です。大きいほど、らせんが縦に伸びます。(Å = 0.1ナノメートル)"));
+    setUpChoice (handedness, params::handednessID, jp ("巻く向き"), { jp ("右巻き(本物)"), jp ("左巻き") },
+                 jp ("らせんの巻く向きです。生き物のDNAのほとんどは右巻きです。"));
+
+    // --- Path ----------------------------------------------------------------------------------
+    setUpKnob (strandSpeedKnob, params::strandSpeedID, jp ("鎖の中の速さ"), jp ("本物は約1.27倍"),
+               jp ("音が鎖の中を伝わる速さが、周りの何倍かです。DNA繊維での測定値(約1.9km/秒)と水中の音速の比を使っています。\n")
+               + jp ("遅くすると、離れた場所の音ほど遅れて届き、響きがばらけます。"));
+    setUpKnob (entryKnob, params::entryID, jp ("音の入口"), jp ("頭からの距離"),
+               jp ("音が鎖に乗る場所です。0で頭の真横。増やすと離れた場所から乗り、鎖を走って頭のそばを通り過ぎます。"));
+    setUpChoice (readDirection, params::readDirectionID, jp ("走る向き"), { jp ("3'→5'(読む向き)"), jp ("5'→3'") },
+                 jp ("音が鎖を走る向きです。2本は逆向きに並んでいるので、どちらを選んでも、2本の音は反対へ走ります。\n")
+                 + jp ("3'→5'は、生き物の酵素が鎖を読むときの向きです。"));
+
+    // --- Listener --------------------------------------------------------------------------------
+    setUpKnob (headAmountKnob, params::headAmountID, jp ("頭の影響"), jp ("耳での音色の変化"),
+               jp ("方向によって変わる、頭と耳の音色をどれだけ加えるかです。実際の頭部模型の測定値を使っています。\n")
+               + jp ("ヘッドホンでは100%が自然です。スピーカーで聴くときは下げてください。"));
+    setUpKnob (headSizeKnob, params::headSizeID, jp ("頭の大きさ"), jp ("両耳の時間差"),
+               jp ("頭の直径です。左右の耳に届く時間の差が変わります。自分に合うと、方向がはっきりします。"));
+    setUpChoice (orientation, params::orientationID, jp ("姿勢"), { jp ("DNAに沿って立つ"), jp ("進む方向を向く") },
+                 jp ("DNAに対する頭の向きです。「立つ」では鎖が頭のまわりを回り、")
+                 + jp ("「進む方向を向く」では、トンネルのように前から後ろへ抜けていきます。"));
+    setUpToggle (autoGainButton, autoGainAttachment, params::autoGainID, jp ("音量をそろえる"),
+                 jp ("DNAの形や大きさを変えても、入力とほぼ同じ音量になるように合わせます。オフにすると、計算どおりの音量になります。"));
+
+    // --- Motion ----------------------------------------------------------------------------------
+    setUpToggle (syncButton, syncAttachment, params::syncID, jp ("テンポ同期"),
+                 jp ("ホストのテンポに合わせて進みます。テンポが取得できない場合は「速さ」の値で動きます。"));
+    setUpChoice (division, params::divisionID, jp ("1巻き"),
+                 { jp ("4小節"), jp ("2小節"), jp ("1小節"), jp ("1/2小節"), jp ("1/4小節"), jp ("1/8小節") },
+                 jp ("テンポ同期・ホスト同期のとき、どれだけの長さで1巻き分進むかです。"));
+    setUpChoice (phaseMode, params::phaseModeID, jp ("位置"),
+                 { jp ("フリー"), jp ("リトリガー"), jp ("ホスト同期") },
+                 jp ("フリー: 自由に進み続けます。\nリトリガー: 再生を始めるたびに開始位置へ戻ります。\n")
+                 + jp ("ホスト同期: 曲の再生位置から場所が決まるので、何度再生しても、書き出しても同じ動きになります。"));
+    setUpChoice (direction, params::directionID, jp ("進む向き"), { jp ("上へ"), jp ("下へ") },
+                 jp ("DNAの中をどちらへ進むかです。鎖が回って聴こえる向きも逆になります。"));
+    setUpKnob (startPhaseKnob, params::startPhaseID, jp ("開始位置"), jp ("らせんの角度"),
+               jp ("リトリガーで戻る位置、およびホスト同期の基準となる位置を、らせんの角度で決めます。フリーのときは音に影響しません。"));
 }
 
 void DNAOrbitAudioProcessorEditor::setUpKnob (Knob& knob, const char* paramID, const juce::String& name,
@@ -451,38 +474,57 @@ bool DNAOrbitAudioProcessorEditor::keyPressed (const juce::KeyPress& key)
     return false;
 }
 
-void DNAOrbitAudioProcessorEditor::showPage (int page)
+void DNAOrbitAudioProcessorEditor::setUnfolded (bool shouldBeUnfolded)
 {
-    currentPage = juce::jlimit (0, 1, page);
-    const juce::ScopedLock lock (processorRef.stateLock);
-    uiStateTree().setProperty (params::editorPagePropertyID, currentPage, nullptr);
+    if (shouldBeUnfolded == unfolded)
+        return;
 
-    const bool basic = currentPage == 0;
+    const int before = getHeight(); // the new size limits may already change it
+    showFoldout (shouldBeUnfolded);
 
-    const auto showKnobs = [] (std::initializer_list<Knob*> knobs, bool visible)
+    // Make room below rather than squeezing the picture, as far as the screen
+    // allows, and give back exactly that much later.
+    int wanted = before - heightAddedByFoldout;
+    if (unfolded)
     {
-        for (auto* knob : knobs)
-        {
-            knob->slider.setVisible (visible);
-            knob->nameLabel.setVisible (visible);
-            knob->hintLabel.setVisible (visible);
-        }
-    };
-    showKnobs ({ &rateKnob, &radiusKnob, &depthKnob, &mixKnob }, basic);
-    showKnobs ({ &symmetryKnob, &startPhaseKnob, &stereoPreserveKnob, &twistKnob, &bassAnchorKnob, &coreKnob, &outputKnob }, ! basic);
-
-    for (auto* choice : { &division, &phaseMode, &direction, &character })
-    {
-        choice->label.setVisible (! basic);
-        choice->box.setVisible (! basic);
+        wanted = before + foldoutHeight;
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getScreenBounds()))
+            wanted = juce::jmin (wanted, juce::jmax (before, juce::roundToInt (display->userBounds.getHeight()) - 90));
+        wanted = juce::jlimit (minHeightUnfolded, maxHeight, wanted);
+        heightAddedByFoldout = wanted - before;
     }
-    for (auto* component : std::initializer_list<juce::Component*> { &syncButton, &autoGainButton, &nullCoreButton,
-                                                                      &motionHeading, &spaceHeading, &mixHeading })
-        component->setVisible (! basic);
+    setSize (getWidth(), juce::jlimit (unfolded ? minHeightUnfolded : minHeight, maxHeight, wanted));
+}
 
-    basicTabButton.setToggleState (basic, juce::dontSendNotification);
-    detailTabButton.setToggleState (! basic, juce::dontSendNotification);
+void DNAOrbitAudioProcessorEditor::showFoldout (bool shouldBeUnfolded)
+{
+    unfolded = shouldBeUnfolded;
+    {
+        const juce::ScopedLock lock (processorRef.stateLock);
+        uiStateTree().setProperty (params::editorPagePropertyID, unfolded ? 1 : 0, nullptr);
+    }
 
+    for (auto* knob : { &strandAngleKnob, &pairsPerTurnKnob, &riseKnob, &strandSpeedKnob, &entryKnob,
+                        &headAmountKnob, &headSizeKnob, &startPhaseKnob })
+    {
+        knob->slider.setVisible (unfolded);
+        knob->nameLabel.setVisible (unfolded);
+        knob->hintLabel.setVisible (unfolded);
+    }
+    for (auto* choice : { &handedness, &readDirection, &orientation, &division, &phaseMode, &direction })
+    {
+        choice->label.setVisible (unfolded);
+        choice->box.setVisible (unfolded);
+    }
+    for (auto& heading : headings)
+        heading.setVisible (unfolded);
+    syncButton.setVisible (unfolded);
+    autoGainButton.setVisible (unfolded);
+
+    foldButton.setToggleState (unfolded, juce::dontSendNotification);
+    foldButton.setTitle (unfolded ? jp ("くわしく調整: 開いています") : jp ("くわしく調整: 閉じています"));
+
+    setResizeLimits (minWidth, unfolded ? minHeightUnfolded : minHeight, maxWidth, maxHeight);
     resized();
     repaint();
 }
@@ -509,16 +551,18 @@ void DNAOrbitAudioProcessorEditor::timerCallback()
     const float rate = processorRef.getEffectiveRateHzForUi();
 
     ui::ReadoutPanel::Data data;
-    data.axisLocked = helixView.isAxisLocked();
+    const auto geometry = processorRef.currentGeometry();
+    data.isRealShape = realdna::isReal (processorRef.apvts);
     data.secondsPerTurn = rate > 0.0f ? 1.0f / rate : 0.0f;
-    data.panA = helixView.getPanA();
-    data.panB = helixView.getPanB();
-    data.centre = helixView.getCentroidX();
-    data.phaseErrorDegrees = helixView.getPhaseErrorDegrees();
+    data.pitchMetres = (float) (geometry.shape.pitch() * geometry.radius);
+    data.opening = helixView.getOpening();
     data.correlation = helixView.getCorrelation();
     data.peakLeft = peaks.left;
     data.peakRight = peaks.right;
     readouts.update (data);
+
+    realShapeButton.setVisible (unfolded || ! data.isRealShape);
+    realShapeButton.setEnabled (! data.isRealShape);
 
     helixView.setBypassed (parameterValue (params::softBypassID) > 0.5f);
 }
@@ -574,7 +618,7 @@ void DNAOrbitAudioProcessorEditor::refreshTransport()
             colour = DnaLookAndFeel::strandAColour();
         }
 
-        const auto modeText = mode == 1 ? jp ("リトリガー — 再生開始で開始位相へ")
+        const auto modeText = mode == 1 ? jp ("リトリガー — 再生開始で開始位置へ")
                             : mode == 2 ? (processorRef.isHostPlayingForUi() ? jp ("ホスト同期 — 曲の位置が取得できません")
                                                                              : jp ("ホスト同期 — 再生待ち"))
                                         : juce::String();
@@ -591,17 +635,12 @@ void DNAOrbitAudioProcessorEditor::refreshInertControls()
     using Source = DNAOrbitAudioProcessor::RateSource;
     const auto source = processorRef.getRateSourceForUi();
     const int mode = juce::roundToInt (parameterValue (params::phaseModeID));
-    const bool nullCore = parameterValue (params::nullCoreID) > 0.5f;
     const bool rateIsInert = source == Source::syncedToHost || source == Source::lockedToHost;
 
     setInert (rateKnob, rateIsInert, jp ("同期中は無効"));
     helixView.setRateIsInert (rateIsInert);
-    // NULL CORE removes exactly the Mid content that Core adds.
-    setInert (coreKnob, nullCore, jp ("いまは無効"));
     setInert (startPhaseKnob, mode == 0, jp ("いまは無効"));
     setInert (division, mode != 2 && parameterValue (params::syncID) < 0.5f);
-
-    warningLabel.setVisible (nullCore);
 }
 
 void DNAOrbitAudioProcessorEditor::setInert (Knob& knob, bool isInert, const juce::String& reason)
@@ -629,9 +668,9 @@ void DNAOrbitAudioProcessorEditor::paint (juce::Graphics& g)
     g.fillRoundedRectangle (panelBounds.toFloat(), 6.0f);
 
     g.setColour (DnaLookAndFeel::outlineColour().withAlpha (0.5f));
-    if (currentPage == 1)
+    if (unfolded)
         for (const int x : groupDividers)
-            g.fillRect (x, panelBounds.getY() + 44, 1, panelBounds.getHeight() - 56);
+            g.fillRect (x, foldoutTop + 4, 1, panelBounds.getBottom() - foldoutTop - 16);
 }
 
 void DNAOrbitAudioProcessorEditor::resized()
@@ -647,28 +686,33 @@ void DNAOrbitAudioProcessorEditor::resized()
     layOutHeader (area.removeFromTop (30));
     area.removeFromTop (10);
 
-    panelBounds = area.removeFromBottom (juce::jlimit (206, 290, juce::roundToInt ((float) getHeight() * 0.33f)));
+    const int mainHeight = juce::jlimit (166, 236, juce::roundToInt ((float) (getHeight() - (unfolded ? foldoutHeight : 0)) * 0.28f));
+    panelBounds = area.removeFromBottom (mainHeight + (unfolded ? foldoutHeight : 0));
     area.removeFromBottom (10);
 
     // --- Centre: read-outs | helix ------------------------------------------------------
     readouts.setBounds (area.removeFromLeft (juce::jlimit (164, 210, getWidth() / 5)));
     area.removeFromLeft (10);
     helixView.setBounds (area);
-    warningLabel.setBounds (area.reduced (8).removeFromTop (24).withSizeKeepingCentre (juce::jmin (330, area.getWidth() - 16), 24));
 
-    // --- Control panel ---------------------------------------------------------------------
+    // --- Main controls, and the bar that unfolds the rest -------------------------------------
     auto panel = panelBounds.reduced (10, 8);
-    auto tabRow = panel.removeFromTop (26);
-    basicTabButton.setBounds (tabRow.removeFromLeft (72));
-    tabRow.removeFromLeft (4);
-    detailTabButton.setBounds (tabRow.removeFromLeft (72));
-    transportStatusLabel.setBounds (tabRow.withTrimmedLeft (12));
-    panel.removeFromTop (6);
+    auto foldout = panel.removeFromBottom (unfolded ? foldoutHeight : 0);
+    auto bar = panel.removeFromBottom (28);
+    panel.removeFromBottom (6);
+    layOutKnobs (panel, { &rateKnob, &sizeKnob, &trailKnob, &outputKnob });
 
-    if (currentPage == 0)
-        layOutKnobs (panel, { &rateKnob, &radiusKnob, &depthKnob, &mixKnob });
-    else
-        layOutDetailPage (panel);
+    foldButton.setBounds (bar.removeFromLeft (130));
+    bar.removeFromLeft (8);
+    realShapeButton.setBounds (bar.removeFromLeft (130));
+    transportStatusLabel.setBounds (bar.withTrimmedLeft (12));
+
+    if (unfolded)
+    {
+        foldout.removeFromTop (10);
+        foldoutTop = foldout.getY();
+        layOutFoldout (foldout);
+    }
 }
 
 void DNAOrbitAudioProcessorEditor::layOutHeader (juce::Rectangle<int> bar)
@@ -715,54 +759,58 @@ void DNAOrbitAudioProcessorEditor::layOutKnobs (juce::Rectangle<int> row, std::i
     }
 }
 
-void DNAOrbitAudioProcessorEditor::layOutDetailPage (juce::Rectangle<int> area)
+void DNAOrbitAudioProcessorEditor::layOutFoldout (juce::Rectangle<int> area)
 {
-    constexpr int gutter = 20;
-    const int usable = area.getWidth() - 2 * gutter;
-    auto motion = area.removeFromLeft (usable * 40 / 100);
-    groupDividers[0] = area.getX() + gutter / 2;
-    area.removeFromLeft (gutter);
-    auto space = area.removeFromLeft (usable * 32 / 100);
-    groupDividers[1] = area.getX() + gutter / 2;
-    area.removeFromLeft (gutter);
-    auto mix = area;
+    constexpr int gutter = 18, rowHeight = 25;
 
-    motionHeading.setBounds (motion.removeFromTop (16));
-    spaceHeading.setBounds (space.removeFromTop (16));
-    mixHeading.setBounds (mix.removeFromTop (16));
-
-    constexpr int rowHeight = 25;
+    // Four groups, as wide as the number of knobs in them asks for.
+    constexpr std::array<int, 4> shares { 29, 22, 22, 27 };
+    const int usable = area.getWidth() - 3 * gutter;
+    std::array<juce::Rectangle<int>, 4> groups;
+    for (std::size_t i = 0; i < groups.size(); ++i)
+    {
+        groups[i] = i == 3 ? area : area.removeFromLeft (usable * shares[i] / 100);
+        if (i < 3)
+        {
+            groupDividers[i] = area.getX() + gutter / 2;
+            area.removeFromLeft (gutter);
+        }
+        headings[i].setBounds (groups[i].removeFromTop (16));
+        groups[i].removeFromTop (4);
+    }
 
     const auto layOutChoice = [] (Choice& choice, juce::Rectangle<int> row)
     {
-        choice.label.setBounds (row.removeFromLeft (32));
+        choice.label.setBounds (row.removeFromLeft (52));
         choice.box.setBounds (row);
     };
 
-    // --- Motion: a column of switches, then two knobs -------------------------------------
+    // --- The first three: knobs, with a menu below and room for a switch ---------------------
+    std::array<juce::Rectangle<int>, 3> menus, switches;
+    for (std::size_t i = 0; i < 3; ++i)
     {
-        auto column = motion.removeFromLeft (juce::jlimit (136, 200, motion.getWidth() / 2)).withTrimmedTop (4);
-        motion.removeFromLeft (6);
-        const int gap = juce::jlimit (3, 12, (column.getHeight() - 4 * rowHeight) / 4);
-
-        syncButton.setBounds (column.removeFromTop (rowHeight));
-        for (auto* choice : { &division, &phaseMode, &direction })
-        {
-            column.removeFromTop (gap);
-            layOutChoice (*choice, column.removeFromTop (rowHeight));
-        }
-        layOutKnobs (motion, { &symmetryKnob, &startPhaseKnob });
+        switches[i] = groups[i].removeFromBottom (rowHeight);
+        groups[i].removeFromBottom (4);
+        menus[i] = groups[i].removeFromBottom (rowHeight);
+        groups[i].removeFromBottom (6);
     }
+    layOutKnobs (groups[0], { &strandAngleKnob, &pairsPerTurnKnob, &riseKnob });
+    layOutKnobs (groups[1], { &strandSpeedKnob, &entryKnob });
+    layOutKnobs (groups[2], { &headAmountKnob, &headSizeKnob });
+    layOutChoice (handedness, menus[0]);
+    layOutChoice (readDirection, menus[1]);
+    layOutChoice (orientation, menus[2]);
+    autoGainButton.setBounds (switches[2]);
 
-    // --- Space: three knobs over the character menu ------------------------------------------
-    layOutChoice (character, space.removeFromBottom (rowHeight));
-    space.removeFromBottom (4);
-    layOutKnobs (space, { &stereoPreserveKnob, &twistKnob, &bassAnchorKnob });
-
-    // --- Mix: two knobs over the two switches ---------------------------------------------------
-    auto switches = mix.removeFromBottom (rowHeight);
-    mix.removeFromBottom (4);
-    autoGainButton.setBounds (switches.removeFromLeft (switches.getWidth() * 46 / 100));
-    nullCoreButton.setBounds (switches);
-    layOutKnobs (mix, { &coreKnob, &outputKnob });
+    // --- Motion: a column of switches, then one knob --------------------------------------------
+    auto column = groups[3].removeFromLeft (groups[3].getWidth() * 62 / 100);
+    groups[3].removeFromLeft (6);
+    const int gap = juce::jlimit (3, 14, (column.getHeight() - 4 * rowHeight) / 4);
+    syncButton.setBounds (column.removeFromTop (rowHeight));
+    for (auto* choice : { &division, &phaseMode, &direction })
+    {
+        column.removeFromTop (gap);
+        layOutChoice (*choice, column.removeFromTop (rowHeight));
+    }
+    layOutKnobs (groups[3].withTrimmedBottom (2 * rowHeight + 10), { &startPhaseKnob });
 }

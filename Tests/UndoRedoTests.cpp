@@ -17,30 +17,30 @@ namespace
             beginTest ("One gesture is one step, however many values it passes through");
             {
                 DNAOrbitAudioProcessor p;
-                const float before = get (p, params::mixID);
-                auto* mix = p.apvts.getParameter (params::mixID);
-                mix->beginChangeGesture();
+                const float before = get (p, params::outputID);
+                auto* output = p.apvts.getParameter (params::outputID);
+                output->beginChangeGesture();
                 for (const float value : { 0.5f, 0.6f, 0.9f })
-                    mix->setValueNotifyingHost (value);
-                mix->endChangeGesture();
+                    output->setValueNotifyingHost (value);
+                output->endChangeGesture();
 
                 p.edits.undo();
-                expectWithinAbsoluteError (get (p, params::mixID), before, 1.0e-3f);
+                expectWithinAbsoluteError (get (p, params::outputID), before, 1.0e-3f);
                 expect (! p.edits.canUndo());
                 p.edits.redo();
-                expectWithinAbsoluteError (get (p, params::mixID), 90.0f, 1.0e-3f);
+                expectWithinAbsoluteError (get (p, params::outputID), 4.2f, 1.0e-2f);
                 expect (! p.edits.canRedo());
             }
 
             beginTest ("Automation is neither recorded nor allowed to clear the redo history");
             {
                 DNAOrbitAudioProcessor p;
-                edit (p, params::mixID, 0.9f);
-                automate (p, params::radiusID, 0.1f);
+                edit (p, params::outputID, 0.9f);
+                automate (p, params::headAmountID, 0.1f);
                 p.apvts.copyState(); // what APVTS's timer does
                 p.edits.undo();
-                expectWithinAbsoluteError (get (p, params::radiusID), 10.0f, 1.0e-3f, "Undo must leave automation alone");
-                automate (p, params::radiusID, 0.2f);
+                expectWithinAbsoluteError (get (p, params::headAmountID), 10.0f, 1.0e-2f, "Undo must leave automation alone");
+                automate (p, params::headAmountID, 0.2f);
                 p.apvts.copyState();
                 expect (p.edits.canRedo());
             }
@@ -65,24 +65,45 @@ namespace
             beginTest ("Overlapping gestures and ScopedSteps form one step");
             {
                 DNAOrbitAudioProcessor p;
-                const float radius = get (p, params::radiusID), depth = get (p, params::depthID);
+                const float size = get (p, params::sizeID), trail = get (p, params::trailID);
                 {
                     const EditHistory::ScopedStep step (&p.edits);
-                    edit (p, params::radiusID, 0.1f);
-                    edit (p, params::depthID, 0.2f);
+                    edit (p, params::sizeID, 0.1f);
+                    edit (p, params::trailID, 0.2f);
                 }
                 p.edits.undo();
-                expectWithinAbsoluteError (get (p, params::radiusID), radius, 1.0e-3f);
-                expectWithinAbsoluteError (get (p, params::depthID), depth, 1.0e-3f);
+                expectWithinAbsoluteError (get (p, params::sizeID), size, 1.0e-3f);
+                expectWithinAbsoluteError (get (p, params::trailID), trail, 1.0e-3f);
                 expect (! p.edits.canUndo());
             }
 
             beginTest ("A gesture that ends where it began leaves no step");
             {
                 DNAOrbitAudioProcessor p;
-                auto* mix = p.apvts.getParameter (params::mixID);
-                edit (p, params::mixID, mix->getValue());
+                auto* output = p.apvts.getParameter (params::outputID);
+                edit (p, params::outputID, output->getValue());
                 expect (! p.edits.canUndo());
+            }
+
+            beginTest ("Going back to the real values is one step, and touches nothing else");
+            {
+                DNAOrbitAudioProcessor p;
+                edit (p, params::sizeID, 0.8f);
+                edit (p, params::strandAngleID, 1.0f);
+                edit (p, params::handednessID, 1.0f);
+                edit (p, params::strandSpeedID, 0.1f);
+                expect (! realdna::isReal (p.apvts));
+                const float size = get (p, params::sizeID);
+
+                realdna::restore (p.apvts, &p.edits);
+                expect (realdna::isReal (p.apvts));
+                expectEquals (get (p, params::strandAngleID), 144.0f);
+                expectEquals (get (p, params::sizeID), size);
+
+                p.edits.undo();
+                expectEquals (get (p, params::strandAngleID), 180.0f);
+                expectEquals (get (p, params::handednessID), 1.0f);
+                expectEquals (get (p, params::sizeID), size);
             }
 
             beginTest ("A preset announces every change to the host as an edit");
@@ -98,10 +119,10 @@ namespace
                 DNAOrbitAudioProcessor p;
                 Counter counter;
                 p.addListener (&counter);
-                presets::apply (p.apvts, presets::presets[8], &p.edits);
+                presets::apply (p.apvts, presets::presets[7], &p.edits);
                 p.edits.undo();
                 p.removeListener (&counter);
-                expectGreaterThan (counter.changes, 4);
+                expectGreaterThan (counter.changes, 5);
                 expectEquals (counter.bare, 0);
                 expectEquals (counter.open, 0);
             }

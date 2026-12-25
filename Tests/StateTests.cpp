@@ -1,6 +1,7 @@
 #include <juce_core/juce_core.h>
 #include "PluginProcessor.h"
 #include "Parameters.h"
+#include "Presets.h"
 
 namespace
 {
@@ -16,17 +17,12 @@ namespace
                 DNAOrbitAudioProcessor processorA;
 
                 // Push every parameter to a distinctive, non-default value.
-                processorA.apvts.getParameter (dnaorbit::params::rateID)->setValueNotifyingHost (0.7f);
-                processorA.apvts.getParameter (dnaorbit::params::syncID)->setValueNotifyingHost (1.0f);
-                processorA.apvts.getParameter (dnaorbit::params::divisionID)->setValueNotifyingHost (0.8f);
-                processorA.apvts.getParameter (dnaorbit::params::radiusID)->setValueNotifyingHost (0.33f);
-                processorA.apvts.getParameter (dnaorbit::params::depthID)->setValueNotifyingHost (0.66f);
-                processorA.apvts.getParameter (dnaorbit::params::symmetryID)->setValueNotifyingHost (0.42f);
-                processorA.apvts.getParameter (dnaorbit::params::twistID)->setValueNotifyingHost (0.9f);
-                processorA.apvts.getParameter (dnaorbit::params::coreID)->setValueNotifyingHost (0.25f);
-                processorA.apvts.getParameter (dnaorbit::params::nullCoreID)->setValueNotifyingHost (1.0f);
-                processorA.apvts.getParameter (dnaorbit::params::mixID)->setValueNotifyingHost (0.61f);
-                processorA.apvts.getParameter (dnaorbit::params::outputID)->setValueNotifyingHost (0.15f);
+                float value = 0.13f;
+                for (auto* parameter : processorA.getParameters())
+                {
+                    parameter->setValueNotifyingHost (parameter->isBoolean() ? 1.0f - parameter->getValue() : value);
+                    value = std::fmod (value + 0.37f, 1.0f);
+                }
 
                 juce::MemoryBlock savedState;
                 processorA.getStateInformation (savedState);
@@ -62,8 +58,8 @@ namespace
                 processor.setStateInformation (empty.getData(), 0);
 
                 // If we got here without crashing, and the processor is still usable, we're good.
-                processor.apvts.getParameter (dnaorbit::params::mixID)->setValueNotifyingHost (0.5f);
-                expectWithinAbsoluteError (processor.apvts.getParameter (dnaorbit::params::mixID)->getValue(), 0.5f, 1.0e-5f);
+                processor.apvts.getParameter (dnaorbit::params::sizeID)->setValueNotifyingHost (0.5f);
+                expectWithinAbsoluteError (processor.apvts.getParameter (dnaorbit::params::sizeID)->getValue(), 0.5f, 1.0e-5f);
             }
 
             beginTest ("Reloading a project (save -> restore into the same instance) does not change audible defaults");
@@ -75,8 +71,8 @@ namespace
                 processor.getStateInformation (savedState);
                 processor.setStateInformation (savedState.getData(), (int) savedState.getSize());
 
-                expectWithinAbsoluteError (processor.apvts.getRawParameterValue (dnaorbit::params::mixID)->load(), 35.0f, 1.0e-3f);
-                expectWithinAbsoluteError (processor.apvts.getRawParameterValue (dnaorbit::params::symmetryID)->load(), 100.0f, 1.0e-3f);
+                expectWithinAbsoluteError (processor.apvts.getRawParameterValue (dnaorbit::params::trailID)->load(), 1.0f, 1.0e-3f);
+                expect (dnaorbit::realdna::isReal (processor.apvts));
 
                 processor.releaseResources();
             }
@@ -172,7 +168,7 @@ namespace
                 // back to that parameter's declared default rather than crashing
                 // or leaving it uninitialised.
                 DNAOrbitAudioProcessor processorA;
-                processorA.apvts.getParameter (dnaorbit::params::mixID)->setValueNotifyingHost (0.61f);
+                processorA.apvts.getParameter (dnaorbit::params::sizeID)->setValueNotifyingHost (0.61f);
                 processorA.apvts.getParameter (dnaorbit::params::autoGainID)->setValueNotifyingHost (0.0f); // non-default, so a wrongly-kept value would be detectable
 
                 juce::MemoryBlock savedState;
@@ -210,8 +206,8 @@ namespace
                             "Missing autoGain node must fall back to its declared default (on)");
 
                     // Every other parameter must still load normally.
-                    expectWithinAbsoluteError (processorB.apvts.getRawParameterValue (dnaorbit::params::mixID)->load(),
-                                                61.0f, 1.0e-2f);
+                    expectWithinAbsoluteError (processorB.apvts.getRawParameterValue (dnaorbit::params::sizeID)->load(),
+                                                processorA.apvts.getRawParameterValue (dnaorbit::params::sizeID)->load(), 1.0e-2f);
                 }
             }
 
@@ -302,7 +298,7 @@ namespace
                 }
             }
 
-            beginTest ("Bypass keeps the engine's orbit phase advancing instead of freezing it");
+            beginTest ("Bypass keeps the engine's position advancing instead of freezing it");
             {
                 DNAOrbitAudioProcessor processor;
                 processor.prepareToPlay (48000.0, 256);
@@ -312,13 +308,13 @@ namespace
                 juce::MidiBuffer midi;
 
                 processor.processBlockBypassed (buffer, midi);
-                const float thetaAfterFirst = processor.getEngine().getVisualState().thetaA;
+                const double turnsAfterFirst = processor.getEngine().getVisualState().turns;
 
                 processor.processBlockBypassed (buffer, midi);
-                const float thetaAfterSecond = processor.getEngine().getVisualState().thetaA;
+                const double turnsAfterSecond = processor.getEngine().getVisualState().turns;
 
-                expect (std::abs (thetaAfterSecond - thetaAfterFirst) > 1.0e-5f,
-                        "Orbit phase must keep advancing across bypassed blocks, not freeze at its pre-bypass value");
+                expect (std::abs (turnsAfterSecond - turnsAfterFirst) > 1.0e-5,
+                        "Position must keep advancing across bypassed blocks, not freeze at its pre-bypass value");
 
                 processor.releaseResources();
             }
@@ -409,148 +405,47 @@ namespace
                 expect (processorB.apvts.state.getChildWithName ("uiState").isValid());
             }
 
-            beginTest ("A fresh instance defaults Stereo Preserve to 70%");
+            beginTest ("A project made with the old engine opens, keeps what still exists, and drops the rest");
             {
-                DNAOrbitAudioProcessor processor;
-                expectWithinAbsoluteError (
-                    processor.apvts.getRawParameterValue (dnaorbit::params::stereoPreserveID)->load(),
-                    70.0f, 1.0e-3f);
-            }
-
-            beginTest ("A schema-1 save (predating Stereo Preserve) loads with it forced to 0%, not the new default");
-            {
-                // Simulates a real project saved by a Phase-0/Phase-1 build:
-                // its XML has schemaVersion=1 and no stereoPreserve PARAM node
-                // at all, since the parameter did not exist yet. Without the
-                // schema-2 override, APVTS would fall back to the parameter's
-                // declared (current-product) default of 70%, silently
-                // changing that project's sound on load.
-                DNAOrbitAudioProcessor processorA;
-                juce::MemoryBlock savedState;
-                processorA.getStateInformation (savedState);
-
-                std::unique_ptr<juce::XmlElement> xml (juce::AudioProcessor::getXmlFromBinary (
-                    savedState.getData(), (int) savedState.getSize()));
-                expect (xml != nullptr);
-
-                if (xml != nullptr)
+                // The values as schema 3 stored them, removed parameters included.
+                juce::XmlElement xml ("PARAMETERS");
+                DNAOrbitAudioProcessor donor;
+                xml = *donor.apvts.copyState().createXml();
+                xml.deleteAllChildElementsWithTagName ("PARAM");
+                xml.setAttribute (dnaorbit::params::schemaVersionPropertyID, 3);
+                const std::pair<const char*, double> old[] = {
+                    { "rate", 0.13 }, { "sync", 1.0 }, { "division", 4.0 }, { "radius", 85.0 }, { "depth", 70.0 },
+                    { "symmetry", 90.0 }, { "twist", 6.0 }, { "core", 12.0 }, { "nullCore", 1.0 }, { "mix", 55.0 },
+                    { "output", -3.0 }, { "autoGain", 0.0 }, { "stereoPreserve", 70.0 }, { "bassAnchorHz", 120.0 },
+                    { "character", 2.0 }, { "phaseMode", 2.0 }, { "startPhase", 90.0 }, { "direction", 1.0 },
+                };
+                for (const auto& [id, value] : old)
                 {
-                    xml->setAttribute (dnaorbit::params::schemaVersionPropertyID, 1);
-
-                    juce::XmlElement* stereoPreserveNode = nullptr;
-                    for (auto* child : xml->getChildIterator())
-                    {
-                        if (child->hasTagName ("PARAM")
-                            && child->getStringAttribute ("id") == dnaorbit::params::stereoPreserveID)
-                        {
-                            stereoPreserveNode = child;
-                            break;
-                        }
-                    }
-                    expect (stereoPreserveNode != nullptr, "Test setup: stereoPreserve PARAM node must exist to remove");
-                    if (stereoPreserveNode != nullptr)
-                        xml->removeChildElement (stereoPreserveNode, true);
-
-                    juce::MemoryBlock schema1State;
-                    juce::AudioProcessor::copyXmlToBinary (*xml, schema1State);
-
-                    DNAOrbitAudioProcessor processorB;
-                    processorB.setStateInformation (schema1State.getData(), (int) schema1State.getSize());
-
-                    expect (processorB.getLoadedSchemaVersion() == 1);
-                    expectWithinAbsoluteError (
-                        processorB.apvts.getRawParameterValue (dnaorbit::params::stereoPreserveID)->load(),
-                        0.0f, 1.0e-3f,
-                        "A schema-1 project must load with Stereo Preserve at 0%, reproducing its original sound");
+                    auto* child = xml.createNewChildElement ("PARAM");
+                    child->setAttribute ("id", id);
+                    child->setAttribute ("value", value);
                 }
-            }
+                juce::MemoryBlock saved;
+                juce::AudioProcessor::copyXmlToBinary (xml, saved);
 
-            beginTest ("A schema-2 save with a custom Stereo Preserve value round-trips unchanged");
-            {
-                DNAOrbitAudioProcessor processorA;
-                processorA.apvts.getParameter (dnaorbit::params::stereoPreserveID)->setValueNotifyingHost (0.42f);
-
-                juce::MemoryBlock savedState;
-                processorA.getStateInformation (savedState);
-
-                DNAOrbitAudioProcessor processorB;
-                processorB.setStateInformation (savedState.getData(), (int) savedState.getSize());
-
-                expect (processorB.getLoadedSchemaVersion() == dnaorbit::params::currentStateSchemaVersion);
-                expectWithinAbsoluteError (
-                    processorB.apvts.getRawParameterValue (dnaorbit::params::stereoPreserveID)->load(),
-                    processorA.apvts.getRawParameterValue (dnaorbit::params::stereoPreserveID)->load(),
-                    1.0e-3f,
-                    "A schema-2 save's chosen Stereo Preserve value must not be reset to 0 or the default");
-            }
-
-            beginTest ("A fresh instance defaults Bass Anchor to 120Hz");
-            {
                 DNAOrbitAudioProcessor processor;
-                expectWithinAbsoluteError (
-                    processor.apvts.getRawParameterValue (dnaorbit::params::bassAnchorHzID)->load(),
-                    120.0f, 1.0e-2f);
-            }
+                processor.apvts.getParameter (dnaorbit::params::sizeID)->setValueNotifyingHost (0.9f);
+                processor.setStateInformation (saved.getData(), (int) saved.getSize());
+                expectEquals (processor.getLoadedSchemaVersion(), 3);
 
-            beginTest ("A schema-2 (or earlier) save predating Bass Anchor loads with it forced to 20Hz (Off)");
-            {
-                DNAOrbitAudioProcessor processorA;
-                juce::MemoryBlock savedState;
-                processorA.getStateInformation (savedState);
+                const auto valueOf = [&processor] (const char* id) { return processor.apvts.getRawParameterValue (id)->load(); };
+                for (const auto& [id, value] : old)
+                    if (processor.apvts.getParameter (id) != nullptr)
+                        expectWithinAbsoluteError (valueOf (id), (float) value, 1.0e-2f, id);
+                expectWithinAbsoluteError (valueOf (dnaorbit::params::sizeID), 1.0f, 1.0e-3f, "New parameters start at their defaults");
+                expect (dnaorbit::realdna::isReal (processor.apvts));
 
-                std::unique_ptr<juce::XmlElement> xml (juce::AudioProcessor::getXmlFromBinary (
-                    savedState.getData(), (int) savedState.getSize()));
-                expect (xml != nullptr);
-
-                if (xml != nullptr)
-                {
-                    xml->setAttribute (dnaorbit::params::schemaVersionPropertyID, 2);
-
-                    juce::XmlElement* bassAnchorNode = nullptr;
-                    for (auto* child : xml->getChildIterator())
-                    {
-                        if (child->hasTagName ("PARAM")
-                            && child->getStringAttribute ("id") == dnaorbit::params::bassAnchorHzID)
-                        {
-                            bassAnchorNode = child;
-                            break;
-                        }
-                    }
-                    expect (bassAnchorNode != nullptr, "Test setup: bassAnchorHz PARAM node must exist to remove");
-                    if (bassAnchorNode != nullptr)
-                        xml->removeChildElement (bassAnchorNode, true);
-
-                    juce::MemoryBlock schema2State;
-                    juce::AudioProcessor::copyXmlToBinary (*xml, schema2State);
-
-                    DNAOrbitAudioProcessor processorB;
-                    processorB.setStateInformation (schema2State.getData(), (int) schema2State.getSize());
-
-                    expect (processorB.getLoadedSchemaVersion() == 2);
-                    expectWithinAbsoluteError (
-                        processorB.apvts.getRawParameterValue (dnaorbit::params::bassAnchorHzID)->load(),
-                        20.0f, 1.0e-2f,
-                        "A schema-2 project must load with Bass Anchor Off (20Hz), reproducing its original sound");
-                }
-            }
-
-            beginTest ("A schema-3 save with a custom Bass Anchor value round-trips unchanged");
-            {
-                DNAOrbitAudioProcessor processorA;
-                processorA.apvts.getParameter (dnaorbit::params::bassAnchorHzID)->setValueNotifyingHost (0.3f);
-
-                juce::MemoryBlock savedState;
-                processorA.getStateInformation (savedState);
-
-                DNAOrbitAudioProcessor processorB;
-                processorB.setStateInformation (savedState.getData(), (int) savedState.getSize());
-
-                expect (processorB.getLoadedSchemaVersion() == dnaorbit::params::currentStateSchemaVersion);
-                expectWithinAbsoluteError (
-                    processorB.apvts.getRawParameterValue (dnaorbit::params::bassAnchorHzID)->load(),
-                    processorA.apvts.getRawParameterValue (dnaorbit::params::bassAnchorHzID)->load(),
-                    1.0e-2f,
-                    "A schema-3 save's chosen Bass Anchor value must not be reset to Off or the default");
+                juce::MemoryBlock again;
+                processor.getStateInformation (again);
+                const auto resaved = juce::AudioProcessor::getXmlFromBinary (again.getData(), (int) again.getSize());
+                for (const char* gone : { "radius", "mix", "nullCore", "character" })
+                    expect (resaved->getChildByAttribute ("id", gone) == nullptr, gone);
+                expectEquals (resaved->getIntAttribute (dnaorbit::params::schemaVersionPropertyID), 4);
             }
         }
     };

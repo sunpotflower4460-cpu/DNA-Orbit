@@ -38,6 +38,7 @@ namespace
         double sampleRate;
         int blockSize;
         int instances;
+        double trailTurns = 1.0; ///< the longer the trail, the more base pairs sound at once
     };
 
     struct Instance
@@ -47,26 +48,14 @@ namespace
         double midPhase = 0.0;
         double sidePhase = 0.0;
 
-        Instance (double sampleRate, int blockSize)
+        Instance (double sampleRate, int blockSize, double trailTurns)
             : buffer (2, blockSize)
         {
             engine.prepare (sampleRate, blockSize, 2);
 
             dnaorbit::dsp::HelixEngine::Parameters p;
-            p.rateHz = 0.35f;
-            p.radius01 = 0.9f;
-            p.depth01 = 0.75f;
-            p.symmetry01 = 0.72f;
-            p.twistMs = 9.0f;
-            p.core01 = 0.12f;
-            p.mix01 = 0.5f;
-            p.autoGain = true;
-            p.stereoPreserve01 = 0.7f;
-            p.bassAnchorHz = 120.0f;
-            p.character = 2;
-            p.phaseMode = 0;
+            p.geometry.trailTurns = trailTurns;
             engine.primeParameters (p);
-            engine.setParameters (p);
         }
 
         void fillInput (double sampleRate)
@@ -101,7 +90,7 @@ namespace
         std::vector<std::unique_ptr<Instance>> instances;
         instances.reserve ((size_t) c.instances);
         for (int i = 0; i < c.instances; ++i)
-            instances.push_back (std::make_unique<Instance> (c.sampleRate, c.blockSize));
+            instances.push_back (std::make_unique<Instance> (c.sampleRate, c.blockSize, c.trailTurns));
 
         for (int block = 0; block < 100; ++block)
             for (auto& instance : instances)
@@ -127,7 +116,7 @@ namespace
         std::cout << std::fixed << std::setprecision (3)
                   << std::setw (7) << c.sampleRate << " Hz  "
                   << std::setw (4) << c.blockSize << " samples  "
-                  << std::setw (2) << c.instances << " instance(s)  "
+                  << std::setw (2) << c.instances << " instance(s)  trail " << c.trailTurns << "  "
                   << std::setw (9) << nsPerSamplePerInstance << " ns/sample/instance  "
                   << std::setw (8) << realtimePercentAllInstances << " % realtime\n";
     }
@@ -140,11 +129,9 @@ int main (int argc, char** argv)
         seconds = juce::jlimit (0.25, 30.0, juce::String (argv[1]).getDoubleValue());
 
     const std::vector<BenchmarkCase> cases {
-        { 44100.0,  64, 1 }, { 44100.0,  64, 10 },
-        { 48000.0, 128, 1 }, { 48000.0, 128, 10 },
-        { 96000.0, 128, 1 }, { 96000.0, 128, 10 },
-        { 192000.0, 256, 1 }, { 192000.0, 256, 10 },
-        { 48000.0,  32, 1 }, { 48000.0, 512, 1 }
+        { 44100.0, 64, 1 }, { 48000.0, 32, 1 }, { 48000.0, 512, 1 }, { 48000.0, 128, 10 },
+        { 96000.0, 128, 1 }, { 192000.0, 256, 1 },
+        { 48000.0, 128, 1, 3.0 }, { 48000.0, 128, 1, 6.0 }
     };
 
     std::cout << "DNA Orbit DSP benchmark\n"

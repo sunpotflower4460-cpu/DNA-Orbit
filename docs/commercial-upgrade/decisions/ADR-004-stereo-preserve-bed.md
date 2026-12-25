@@ -10,6 +10,7 @@
 
 ## 状態
 
+- 廃止(対象の方式をADR-022で削除した。以下は当時の記録)
 - Accepted (supersedes ADR-003's `sourceA = M + p*S` / `sourceB = M - p*S` design)
 
 ## 題名

@@ -40,17 +40,10 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     /**
-     * How long the plugin keeps producing audible output after its input
-     * goes silent. Hosts use this to decide how long to keep pulling audio
-     * on an offline bounce or freeze, so under-reporting truncates the tail.
-     *
-     * The worst case is not the longest delay but the lowest engaged Bass
-     * Anchor crossover (just above its 20Hz "Off" threshold), which rings for
-     * about 60-67ms. Pinned by Tests/TailLengthTests.cpp, which fails if a
-     * future change pushes the real tail past what is declared here. See
-     * ADR-013.
+     * How long sound stays on the strands and in the air after the input
+     * stops. Hosts use it to decide how much more to render when bouncing.
      */
-    double getTailLengthSeconds() const override { return 0.1; }
+    double getTailLengthSeconds() const override;
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -74,18 +67,11 @@ public:
 
     dnaorbit::dsp::HelixEngine& getEngine() noexcept { return engine; }
 
-    /**
-     * Schema version the currently-loaded state was saved under (see
-     * Parameters::currentStateSchemaVersion). A fresh instance with nothing
-     * loaded reports the current version, i.e. "nothing to migrate". Future
-     * parameters that need a different default for state saved before they
-     * existed (e.g. Stereo Preserve in a later phase) should compare against
-     * this rather than re-deriving version logic themselves.
-     */
+    /** Schema version of the state loaded last; the current one if none was. */
     int getLoadedSchemaVersion() const noexcept { return loadedSchemaVersion; }
 
     /**
-     * What is actually driving the orbit rate right now, for the editor to
+     * What is actually driving the rate right now, for the editor to
      * display. The UI/UX spec (03_UIUX再設計仕様書 §3.1) requires that a
      * control which has stopped affecting the sound must not look like it
      * still does: with Sync on and a host tempo available, the Rate
@@ -107,8 +93,11 @@ public:
         return static_cast<RateSource> (uiRateSource.load (std::memory_order_relaxed));
     }
 
-    /** The rate the orbit is really turning at, whatever decides it. */
+    /** Helical turns per second the listener is really moving at, whatever decides it. */
     float getEffectiveRateHzForUi() const noexcept { return uiEffectiveRateHz.load (std::memory_order_relaxed); }
+
+    /** The geometry the parameters describe. For the editor and the tail length as well as for the engine. */
+    dnaorbit::dsp::HelixPropagation::Geometry currentGeometry() const noexcept;
 
     /** Host transport play state, for the Host Lock status chip (spec §3.4). */
     bool isHostPlayingForUi() const noexcept { return uiHostPlaying.load (std::memory_order_relaxed); }
@@ -119,7 +108,7 @@ private:
     /**
      * Scratch space for processBlockBypassed(): sized once in prepareToPlay()
      * so the audio thread never allocates. Lets the engine's internal state
-     * (orbit phase, smoothers, filters) keep advancing while bypassed without
+     * (position, smoothers, delay lines) keep advancing while bypassed without
      * touching the audible dry passthrough - see processBlockBypassed().
      */
     juce::AudioBuffer<float> bypassScratchBuffer;
@@ -137,23 +126,25 @@ private:
     std::atomic<float>* rateHzParam     = nullptr;
     std::atomic<float>* syncParam       = nullptr;
     std::atomic<float>* divisionParam   = nullptr;
-    std::atomic<float>* radiusParam     = nullptr;
-    std::atomic<float>* depthParam      = nullptr;
-    std::atomic<float>* symmetryParam   = nullptr;
-    std::atomic<float>* twistParam      = nullptr;
-    std::atomic<float>* coreParam       = nullptr;
-    std::atomic<float>* nullCoreParam   = nullptr;
-    std::atomic<float>* mixParam        = nullptr;
-    std::atomic<float>* outputParam     = nullptr;
-    std::atomic<float>* autoGainParam   = nullptr;
-    std::atomic<float>* stereoPreserveParam = nullptr;
-    std::atomic<float>* bassAnchorHzParam   = nullptr;
-    std::atomic<float>* characterParam      = nullptr;
-    std::atomic<float>* phaseModeParam      = nullptr;
-    std::atomic<float>* startPhaseParam     = nullptr;
-    std::atomic<float>* directionParam      = nullptr;
-    std::atomic<float>* softBypassParam     = nullptr;
-    std::atomic<float>* monoPreviewParam    = nullptr;
+    std::atomic<float>* phaseModeParam  = nullptr;
+    std::atomic<float>* startPhaseParam = nullptr;
+    std::atomic<float>* directionParam  = nullptr;
+    std::atomic<float>* sizeParam       = nullptr;
+    std::atomic<float>* trailParam      = nullptr;
+    std::atomic<float>* strandAngleParam   = nullptr;
+    std::atomic<float>* pairsPerTurnParam  = nullptr;
+    std::atomic<float>* riseParam          = nullptr;
+    std::atomic<float>* handednessParam    = nullptr;
+    std::atomic<float>* strandSpeedParam   = nullptr;
+    std::atomic<float>* entryParam         = nullptr;
+    std::atomic<float>* readDirectionParam = nullptr;
+    std::atomic<float>* orientationParam   = nullptr;
+    std::atomic<float>* headAmountParam    = nullptr;
+    std::atomic<float>* headSizeParam      = nullptr;
+    std::atomic<float>* outputParam      = nullptr;
+    std::atomic<float>* autoGainParam    = nullptr;
+    std::atomic<float>* softBypassParam  = nullptr;
+    std::atomic<float>* monoPreviewParam = nullptr;
 
     int loadedSchemaVersion = dnaorbit::params::currentStateSchemaVersion;
 

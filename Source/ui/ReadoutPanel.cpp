@@ -46,8 +46,9 @@ namespace dnaorbit::ui
     juce::String ReadoutPanel::describe() const
     {
         const float held = juce::jmax (left.heldDb, right.heldDb);
-        return (data.axisLocked ? jp ("中心軸 固定") : jp ("中心軸 ゆらぎ"))
-             + jp ("、1周 ") + juce::String (data.secondsPerTurn, 2) + jp (" 秒、左右の相関 ") + signedNumber (data.correlation, 2)
+        return (data.isRealShape ? jp ("本物のDNAの形") : jp ("変えた形"))
+             + jp ("、1周 ") + juce::String (data.secondsPerTurn, 2) + jp (" 秒、開き ")
+             + juce::String (juce::roundToInt (100.0f * std::abs (data.opening))) + jp ("%、左右の相関 ") + signedNumber (data.correlation, 2)
              + jp ("、出力 ") + (held <= meterFloorDb ? jp ("無音") : signedNumber (held, 1) + " dB");
     }
 
@@ -78,7 +79,7 @@ namespace dnaorbit::ui
         auto area = getLocalBounds().reduced (12, 9);
 
         // Spread over whatever height there is, up to a point.
-        constexpr int contentHeight = 214;
+        constexpr int contentHeight = 208;
         const int gap = juce::jlimit (0, 26, (area.getHeight() - contentHeight) / 4);
 
         const auto row = [&] (const juce::String& name, const juce::String& value, juce::Colour valueColour)
@@ -91,23 +92,23 @@ namespace dnaorbit::ui
             g.drawText (value, line, juce::Justification::centredRight);
         };
 
-        // --- Axis ------------------------------------------------------------------
+        // --- Shape -----------------------------------------------------------------
         {
             auto line = area.removeFromTop (22);
-            const auto colour = data.axisLocked ? DnaLookAndFeel::centreLockedColour() : DnaLookAndFeel::centreDriftColour();
+            const auto colour = data.isRealShape ? DnaLookAndFeel::centreLockedColour() : DnaLookAndFeel::centreDriftColour();
             const auto mark = line.removeFromLeft (17).toFloat().withSizeKeepingCentre (10.0f, 10.0f).translated (-3.0f, 0.0f);
             g.setColour (colour);
-            // A full disc for fixed, a hollow one for drifting: not colour alone.
-            if (data.axisLocked)
+            // A full disc for the real thing, a hollow one otherwise: not colour alone.
+            if (data.isRealShape)
                 g.fillEllipse (mark);
             else
                 g.drawEllipse (mark.reduced (1.0f), 2.0f);
             g.setFont (DnaLookAndFeel::uiFont (14.0f, true));
-            g.drawText (data.axisLocked ? jp ("中心軸 固定") : jp ("中心軸 ゆらぎ"), line, juce::Justification::centredLeft);
+            g.drawText (data.isRealShape ? jp ("本物のDNAの形") : jp ("形を変えています"), line, juce::Justification::centredLeft);
         }
         area.removeFromTop (gap);
 
-        // --- Orbit time ---------------------------------------------------------------
+        // --- Time per turn ---------------------------------------------------------------
         {
             const auto line = area.removeFromTop (26);
             g.setFont (DnaLookAndFeel::uiFont (12.0f));
@@ -121,12 +122,27 @@ namespace dnaorbit::ui
         }
         area.removeFromTop (gap);
 
-        // --- Geometry: +x, -x and their midpoint, literally -----------------------------
-        const auto axisColour = data.axisLocked ? text : DnaLookAndFeel::centreDriftColour();
-        row (jp ("Aの位置"), signedNumber (data.panA, 3), DnaLookAndFeel::strandAColour());
-        row (jp ("Bの位置"), signedNumber (data.panB, 3), DnaLookAndFeel::strandBColour());
-        row (jp ("中心"), signedNumber (data.centre, 3), axisColour);
-        row (jp ("位相のずれ"), signedNumber (data.phaseErrorDegrees, 1) + jp ("°"), axisColour);
+        // --- Motion, and the opening it produces -------------------------------------------
+        const auto drawBar = [&] (juce::Rectangle<float> bar)
+        {
+            g.setColour (DnaLookAndFeel::controlColour());
+            g.fillRoundedRectangle (bar, 0.5f * bar.getHeight());
+        };
+        row (jp ("1巻きの長さ"), juce::String (data.pitchMetres, 1) + " m", text);
+        row (jp ("進む速さ"), data.secondsPerTurn > 0.0f ? juce::String (data.pitchMetres / data.secondsPerTurn, 1) + jp (" m/秒")
+                                                      : juce::String ("-"), text);
+        row (jp ("2本の開き"), juce::String (juce::roundToInt (100.0f * std::abs (data.opening))) + "%", text);
+        {
+            // Opens and closes from the middle, like the strands themselves.
+            const auto bar = area.removeFromTop (9).toFloat().withSizeKeepingCentre ((float) area.getWidth(), 5.0f);
+            drawBar (bar);
+            const float reach = juce::jlimit (-1.0f, 1.0f, data.opening) * (0.5f * bar.getWidth() - 4.0f);
+            for (const float side : { -1.0f, 1.0f })
+            {
+                g.setColour (side < 0.0f ? DnaLookAndFeel::strandAColour() : DnaLookAndFeel::strandBColour());
+                g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (bar.getCentre().translated (side * reach, 0.0f)));
+            }
+        }
         area.removeFromTop (gap);
 
         // --- Correlation ------------------------------------------------------------------
@@ -138,8 +154,7 @@ namespace dnaorbit::ui
             row (jp ("左右の相関"), signedNumber (c, 2), colour);
 
             const auto bar = area.removeFromTop (9).toFloat().withSizeKeepingCentre ((float) area.getWidth(), 5.0f);
-            g.setColour (DnaLookAndFeel::controlColour());
-            g.fillRoundedRectangle (bar, 2.5f);
+            drawBar (bar);
             g.setColour (dim.withAlpha (0.7f));
             g.fillRect (juce::Rectangle<float> (1.0f, 9.0f).withCentre (bar.getCentre()));
             const float x = juce::jmap (c, -1.0f, 1.0f, bar.getX() + 4.0f, bar.getRight() - 4.0f);
@@ -173,8 +188,7 @@ namespace dnaorbit::ui
                 return juce::jmap (juce::jlimit (meterFloorDb, meterTopDb, db), meterFloorDb, meterTopDb, bar.getX(), bar.getRight());
             };
 
-            g.setColour (DnaLookAndFeel::controlColour());
-            g.fillRoundedRectangle (bar, 3.0f);
+            drawBar (bar);
             g.setColour (now < meter->clippedUntilMs ? DnaLookAndFeel::warningColour() : DnaLookAndFeel::strandAColour());
             if (meter->shownDb > meterFloorDb)
                 g.fillRoundedRectangle (bar.withRight (xAt (meter->shownDb)), 3.0f);

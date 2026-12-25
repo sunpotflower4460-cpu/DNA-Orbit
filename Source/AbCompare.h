@@ -86,16 +86,8 @@ namespace dnaorbit::ab
 
         forEachComparedParameter (apvts.processor, [&] (juce::RangedAudioParameter& p)
         {
-            if (! incoming.hasProperty (p.paramID))
-                return;
-
-            const float value = p.convertTo0to1 ((float) incoming.getProperty (p.paramID));
-            if (! juce::approximatelyEqual (value, p.getValue()))
-            {
-                p.beginChangeGesture();
-                p.setValueNotifyingHost (value);
-                p.endChangeGesture();
-            }
+            if (incoming.hasProperty (p.paramID))
+                setAsEdit (p, p.convertTo0to1 ((float) incoming.getProperty (p.paramID)));
         });
 
         ab.getParent().setProperty (params::presetNamePropertyID,

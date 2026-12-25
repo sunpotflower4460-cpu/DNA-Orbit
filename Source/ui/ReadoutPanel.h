@@ -6,16 +6,17 @@
 
 namespace dnaorbit::ui
 {
-    /** The live read-outs beside the helix: axis state, orbit time, correlation, output level. */
+    /** The live read-outs beside the helix: shape, motion, opening, correlation, output level. */
     class ReadoutPanel : public juce::Component,
                          public juce::SettableTooltipClient
     {
     public:
         struct Data
         {
-            bool  axisLocked = true;
+            bool  isRealShape = true;       ///< nothing measured on real DNA has been changed
             float secondsPerTurn = 0.0f;
-            float panA = 0.0f, panB = 0.0f, centre = 0.0f, phaseErrorDegrees = 0.0f;
+            float pitchMetres = 0.0f;       ///< height of one turn
+            float opening = 0.0f;           ///< how far apart the strands are, left to right: see HelixView3D::getOpening()
             float correlation = 1.0f;
             float peakLeft = 0.0f, peakRight = 0.0f; ///< linear, since the last update
         };

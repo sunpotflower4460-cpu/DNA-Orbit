@@ -2,11 +2,10 @@
  * Headless screenshot harness.
  *
  * The Standalone build cannot animate in a container with no audio device: with
- * no audio callback, processBlock never runs, the orbit phase never advances and
+ * no audio callback, processBlock never runs, the DNA never moves and
  * the visualiser is frozen. This tool drives the processor directly from the
  * message thread while pumping the event loop, so the timers fire and the view
- * animates exactly as it would in a DAW - which makes it possible to actually
- * SEE and verify the locked-vs-drifting centre line.
+ * animates exactly as it would in a DAW.
  *
  * Usage: RenderShots <output-directory>
  */
@@ -46,7 +45,7 @@ namespace
     struct Scenario
     {
         const char* fileName;
-        int    page;         // 0 = basic, 1 = detail
+        int    page;         // 1 = the fine adjustments are unfolded
         int    width, height;
         double secondsToRun = 3.0;
         const char* presetName = nullptr;
@@ -151,25 +150,22 @@ int main (int argc, char** argv)
 
     namespace id = dnaorbit::params;
     const Scenario scenarios[] = {
-        { "shot_basic_locked.png",   0, 940, 660 },
-        { "shot_detail_locked.png",  1, 940, 660 },
-        { "shot_basic_preset.png",   0, 940, 660, 3.0, "パッドを回す" },
-        { "shot_drift_70.png",       0, 940, 660, 8.0, nullptr, { { id::symmetryID, 70.0f }, { id::rateID, 2.0f } } },
-        { "shot_drift_40.png",       0, 940, 660, 8.0, nullptr, { { id::symmetryID, 40.0f }, { id::rateID, 2.0f } } },
-        { "shot_ccw.png",            0, 940, 660, 3.0, nullptr, { { id::directionID, 1.0f }, { id::rateID, 1.0f } } },
-        { "shot_nullcore.png",       1, 940, 660, 3.0, "実験:中心を消す" },
-        { "shot_bypass.png",         0, 940, 660, 3.0, nullptr, { { id::softBypassID, 1.0f }, { id::monoPreviewID, 1.0f } } },
+        { "shot_default.png",         0, 940, 660 },
+        { "shot_unfolded.png",        1, 940, 884 },
+        { "shot_open.png",            0, 940, 660, 3.0, "本物のDNA", { { id::startPhaseID, 0.0f }, { id::rateID, 0.02f } } },
+        { "shot_changed_shape.png",   1, 940, 884, 2.0, "詰まったらせん", { { id::strandAngleID, 180.0f }, { id::handednessID, 1.0f } } },
+        { "shot_long_trail.png",      0, 940, 660, 2.0, "鎖に長く残る" },
+        { "shot_tunnel.png",          0, 940, 660, 2.0, "トンネルを進む" },
+        { "shot_bypass.png",          0, 940, 660, 2.0, nullptr, { { id::softBypassID, 1.0f }, { id::monoPreviewID, 1.0f } } },
         // Sync ON with no host playhead is the "Sync is on but inert" state:
-        // the editor must say the orbit still runs off the Rate knob rather
-        // than showing a bare SYNC badge (spec 03 3.1).
-        { "shot_sync_no_tempo.png",  0, 940, 660, 3.0, nullptr, { { id::syncID, 1.0f } } },
-        { "shot_host_lock.png",      1, 940, 660, 3.0, "1小節で1周", {}, true },
-        // Minimum and maximum of setResizeLimits(). A layout regression shows
-        // up first at the minimum, on the Detail tab.
-        { "shot_basic_min.png",      0, 780, 540 },
-        { "shot_detail_min.png",     1, 780, 540 },
-        { "shot_basic_max.png",      0, 1600, 1100 },
-        { "shot_detail_max.png",     1, 1600, 1100 },
+        // the editor must say that the Rate knob is still in charge.
+        { "shot_sync_no_tempo.png",   0, 940, 660, 2.0, nullptr, { { id::syncID, 1.0f } } },
+        { "shot_host_lock.png",       1, 940, 884, 2.0, "1小節で1巻き", {}, true },
+        // The limits of the window. A layout regression shows up here first.
+        { "shot_min.png",             0, 780, 540, 2.0 },
+        { "shot_unfolded_min.png",    1, 780, 700, 2.0 },
+        { "shot_max.png",             0, 1600, 1200, 2.0 },
+        { "shot_unfolded_max.png",    1, 1600, 1200, 2.0 },
     };
 
     bool allOk = true;

@@ -26,39 +26,38 @@ namespace
                     DNAOrbitAudioProcessor processorA;
                     DNAOrbitAudioProcessor processorB;
 
-                    processorB.apvts.getParameter (dnaorbit::params::syncID)->setValueNotifyingHost (1.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::divisionID)->setValueNotifyingHost (0.9f);
-                    processorB.apvts.getParameter (dnaorbit::params::outputID)->setValueNotifyingHost (0.1f);
-                    processorB.apvts.getParameter (dnaorbit::params::autoGainID)->setValueNotifyingHost (0.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::mixID)->setValueNotifyingHost (0.9f);
-                    processorB.apvts.getParameter (dnaorbit::params::stereoPreserveID)->setValueNotifyingHost (0.05f);
-                    processorB.apvts.getParameter (dnaorbit::params::bassAnchorHzID)->setValueNotifyingHost (0.9f);
-                    processorB.apvts.getParameter (dnaorbit::params::characterID)->setValueNotifyingHost (1.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::phaseModeID)->setValueNotifyingHost (1.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::startPhaseID)->setValueNotifyingHost (0.7f);
-                    processorB.apvts.getParameter (dnaorbit::params::directionID)->setValueNotifyingHost (1.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::softBypassID)->setValueNotifyingHost (1.0f);
-                    processorB.apvts.getParameter (dnaorbit::params::monoPreviewID)->setValueNotifyingHost (1.0f);
+                    float value = 0.9f;
+                    for (auto* parameter : processorB.getParameters())
+                    {
+                        parameter->setValueNotifyingHost (value);
+                        value = std::fmod (value + 0.41f, 1.0f);
+                    }
 
                     dnaorbit::presets::apply (processorA.apvts, preset);
                     dnaorbit::presets::apply (processorB.apvts, preset);
 
-                    for (const auto* id : { dnaorbit::params::rateID, dnaorbit::params::syncID,
-                                             dnaorbit::params::divisionID, dnaorbit::params::radiusID,
-                                             dnaorbit::params::depthID, dnaorbit::params::symmetryID,
-                                             dnaorbit::params::twistID, dnaorbit::params::coreID,
-                                             dnaorbit::params::nullCoreID, dnaorbit::params::mixID,
-                                             dnaorbit::params::outputID, dnaorbit::params::autoGainID,
-                                             dnaorbit::params::stereoPreserveID, dnaorbit::params::bassAnchorHzID,
-                                             dnaorbit::params::characterID, dnaorbit::params::phaseModeID,
-                                             dnaorbit::params::startPhaseID, dnaorbit::params::directionID,
-                                             dnaorbit::params::softBypassID, dnaorbit::params::monoPreviewID })
+                    for (int k = 0; k < processorA.getParameters().size(); ++k)
+                        expectWithinAbsoluteError (processorA.getParameters()[k]->getValue(), processorB.getParameters()[k]->getValue(),
+                                                   1.0e-6f, processorA.getParameters()[k]->getName (30));
+                }
+            }
+
+            beginTest ("Preset values are in range, and the ones called real leave the measured values alone");
+            {
+                for (const auto& preset : dnaorbit::presets::presets)
+                {
+                    DNAOrbitAudioProcessor processor;
+                    for (const auto& [id, value] : preset.values)
                     {
-                        expectWithinAbsoluteError (processorA.apvts.getRawParameterValue (id)->load(),
-                                                    processorB.apvts.getRawParameterValue (id)->load(), 1.0e-3f,
-                                                    juce::String ("Preset ") + preset.name + " must set " + id
-                                                        + " the same way regardless of prior state");
+                        const auto* parameter = processor.apvts.getParameter (id);
+                        expect (parameter != nullptr, id);
+                        if (parameter != nullptr)
+                            expectWithinAbsoluteError (parameter->convertFrom0to1 (parameter->convertTo0to1 (value)), value, 0.006f, id);
                     }
+                    dnaorbit::presets::apply (processor.apvts, preset);
+                    const bool shouldBeReal = juce::String (juce::CharPointer_UTF8 (preset.category))
+                                           != juce::String (juce::CharPointer_UTF8 ("形を変える"));
+                    expect (dnaorbit::realdna::isReal (processor.apvts) == shouldBeReal, preset.name);
                 }
             }
 
@@ -83,8 +82,8 @@ namespace
                 dnaorbit::presets::apply (processor.apvts, preset);
                 expect (dnaorbit::presets::matchesCurrentState (processor.apvts, preset));
 
-                // Nudge Mix far enough that it cannot be mistaken for float round-off.
-                processor.apvts.getParameter (dnaorbit::params::mixID)->setValueNotifyingHost (0.99f);
+                // Nudge a knob far enough that it cannot be mistaken for float round-off.
+                processor.apvts.getParameter (dnaorbit::params::trailID)->setValueNotifyingHost (0.99f);
                 expect (! dnaorbit::presets::matchesCurrentState (processor.apvts, preset),
                         "Nudging a parameter away from the preset must be detected as modified");
 

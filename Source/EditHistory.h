@@ -7,6 +7,16 @@
 
 namespace dnaorbit
 {
+    /** Sets a parameter the way a knob does, so that hosts can record it. Does nothing if it is there already. */
+    inline void setAsEdit (juce::RangedAudioParameter& parameter, float normalised)
+    {
+        if (juce::approximatelyEqual (normalised, parameter.getValue()))
+            return;
+        parameter.beginChangeGesture();
+        parameter.setValueNotifyingHost (normalised);
+        parameter.endChangeGesture();
+    }
+
     /**
      * Undo/redo of what the user did - and of nothing else.
      *

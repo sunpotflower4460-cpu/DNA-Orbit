@@ -107,17 +107,16 @@ target_sources(DNAOrbit PRIVATE
     Source/EditHistory.h
     Source/dsp/HelixEngine.cpp
     Source/dsp/HelixEngine.h
-    Source/dsp/OrbitMath.h
-    Source/dsp/OnePoleLowPass.h
-    Source/dsp/CrossoverFilter.h
-    Source/dsp/FractionalDelay.h
-    Source/dsp/StereoUtilities.h
+    Source/dsp/HelixPropagation.cpp
+    Source/dsp/HelixPropagation.h
+    Source/dsp/HeadModel.cpp
+    Source/dsp/HeadModel.h
+    Source/dsp/DnaGeometry.h
     Source/ui/HelixView3D.cpp
     Source/ui/HelixView3D.h
     Source/ui/ParamSlider.h
     Source/ui/ReadoutPanel.cpp
     Source/ui/ReadoutPanel.h
-    Source/ui/HelixHistory.h
     Source/ui/Projection3D.h
     Source/ui/SphereSprite.h
     Source/ui/DnaLookAndFeel.cpp
@@ -125,6 +124,10 @@ target_sources(DNAOrbit PRIVATE
 )
 
 target_include_directories(DNAOrbit PRIVATE Source)
+
+# The measured head (MIT KEMAR, 1994; see Tools/prepare_kemar.py).
+juce_add_binary_data(DNAOrbitData SOURCES Resources/kemar.bin)
+set_target_properties(DNAOrbitData PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 if (DNA_ORBIT_WARNINGS_AS_ERRORS AND NOT MSVC)
     # Applied per-source-file (not via target_compile_options/
@@ -144,6 +147,7 @@ target_compile_definitions(DNAOrbit PUBLIC
 )
 
 target_link_libraries(DNAOrbit PUBLIC
+    DNAOrbitData
     juce::juce_audio_utils
     juce::juce_dsp
     juce::juce_recommended_config_flags
@@ -175,35 +179,12 @@ if (DNA_ORBIT_BUILD_TOOLS)
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 
-    # Developer tool: prints Wet RMS/L-R balance/mono-sum/correlation for a
-    # fixed set of input conditions across Stereo Preserve values, using the
-    # real HelixEngine. Backs the measurements cited in
-    # docs/commercial-upgrade/decisions/ADR-004-stereo-preserve-bed.md.
-    add_executable(DNAOrbitStereoPreserveAnalysis Tools/StereoPreserveAnalysis.cpp)
-    target_include_directories(DNAOrbitStereoPreserveAnalysis PRIVATE Source)
-    target_link_libraries(DNAOrbitStereoPreserveAnalysis PRIVATE
-        DNAOrbit
-        juce::juce_audio_processors
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_warning_flags)
-
     # Developer tool: deterministic DSP throughput benchmark. Absolute
     # numbers from this container are not trustworthy (see ADR-005); the
     # value is before/after comparison on one machine in one session.
     add_executable(DNAOrbitBenchmarkDSP Tools/BenchmarkDSP.cpp)
     target_include_directories(DNAOrbitBenchmarkDSP PRIVATE Source)
     target_link_libraries(DNAOrbitBenchmarkDSP PRIVATE
-        DNAOrbit
-        juce::juce_audio_processors
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_warning_flags)
-
-    # Developer tool: measures how audible a parameter set actually is
-    # (pan swing, width, level, mono fold-down), so preset intensity can be
-    # tuned from measurements rather than guesswork.
-    add_executable(DNAOrbitPresetIntensityAnalysis Tools/PresetIntensityAnalysis.cpp)
-    target_include_directories(DNAOrbitPresetIntensityAnalysis PRIVATE Source)
-    target_link_libraries(DNAOrbitPresetIntensityAnalysis PRIVATE
         DNAOrbit
         juce::juce_audio_processors
         juce::juce_recommended_config_flags

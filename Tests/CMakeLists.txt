@@ -4,24 +4,12 @@
 
 add_executable(DNAOrbitTests
     TestMain.cpp
-    OrbitMathTests.cpp
-    HelixEngineTests.cpp
-    StateTests.cpp
-    LevelMatchTests.cpp
-    GeometryTests.cpp
-    BaselineRegressionTests.cpp
+    DnaGeometryTests.cpp
+    PropagationTests.cpp
+    EngineTests.cpp
     PresetsTests.cpp
-    StereoPreserveTests.cpp
-    CrossoverFilterTests.cpp
-    BassAnchorTests.cpp
-    CharacterTests.cpp
-    HostPhaseLockTests.cpp
-    SoftBypassTests.cpp
-    TailLengthTests.cpp
-    MonoPreviewTests.cpp
+    StateTests.cpp
     UndoRedoTests.cpp
-    PresetIntensityTests.cpp
-    EngineQualityTests.cpp
     ProcessorBehaviourTests.cpp
 )
 
@@ -33,13 +21,8 @@ if (DNA_ORBIT_WARNINGS_AS_ERRORS AND NOT MSVC)
     # prebuilt static lib - see the build log), and this project does not
     # control JUCE's own warnings.
     set_source_files_properties(
-        TestMain.cpp OrbitMathTests.cpp HelixEngineTests.cpp StateTests.cpp
-        LevelMatchTests.cpp GeometryTests.cpp BaselineRegressionTests.cpp
-        PresetsTests.cpp StereoPreserveTests.cpp CrossoverFilterTests.cpp
-        BassAnchorTests.cpp CharacterTests.cpp HostPhaseLockTests.cpp
-        SoftBypassTests.cpp TailLengthTests.cpp MonoPreviewTests.cpp
-        UndoRedoTests.cpp PresetIntensityTests.cpp
-        EngineQualityTests.cpp ProcessorBehaviourTests.cpp
+        TestMain.cpp DnaGeometryTests.cpp PropagationTests.cpp EngineTests.cpp
+        PresetsTests.cpp StateTests.cpp UndoRedoTests.cpp ProcessorBehaviourTests.cpp
         PROPERTIES COMPILE_OPTIONS "-Werror")
 endif()
 
@@ -51,5 +34,11 @@ target_link_libraries(DNAOrbitTests PRIVATE
     juce::juce_recommended_warning_flags
 )
 
-add_test(NAME DNAOrbitTests COMMAND DNAOrbitTests)
-set_tests_properties(DNAOrbitTests PROPERTIES TIMEOUT 600)
+# One CTest entry per test class, so that they can run side by side (ctest -j).
+set(DNA_ORBIT_TEST_CLASSES DnaGeometry EngineRobustness EngineChanges EngineTransport EngineOutput
+    Presets ProcessorBehaviour Propagation State UndoRedo)
+foreach(test_class IN LISTS DNA_ORBIT_TEST_CLASSES)
+    add_test(NAME DNAOrbit.${test_class} COMMAND DNAOrbitTests ${test_class})
+    set_tests_properties(DNAOrbit.${test_class} PROPERTIES TIMEOUT 1200)
+endforeach()
+add_test(NAME DNAOrbit.AllClassesListed COMMAND DNAOrbitTests --check-names ${DNA_ORBIT_TEST_CLASSES})

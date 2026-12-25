@@ -62,7 +62,7 @@ fi
 step "Release build + full CTest suite"
 if cmake -S . -B build-validate-release -DCMAKE_BUILD_TYPE=Release >/tmp/local_validate_release_configure.log 2>&1 \
     && cmake --build build-validate-release -j "$JOBS" >/tmp/local_validate_release_build.log 2>&1 \
-    && ctest --test-dir build-validate-release --output-on-failure >/tmp/local_validate_release_ctest.log 2>&1
+    && ctest --test-dir build-validate-release -j 3 --output-on-failure >/tmp/local_validate_release_ctest.log 2>&1
 then
     echo "OK - see /tmp/local_validate_release_ctest.log for the full test list"
 else
@@ -73,7 +73,7 @@ fi
 step "ASan+UBSan Debug build + full CTest suite"
 if cmake -S . -B build-validate-asan -DCMAKE_BUILD_TYPE=Debug -DDNA_ORBIT_SANITIZERS="address,undefined" >/tmp/local_validate_asan_configure.log 2>&1 \
     && cmake --build build-validate-asan -j "$JOBS" >/tmp/local_validate_asan_build.log 2>&1 \
-    && ctest --test-dir build-validate-asan --output-on-failure >/tmp/local_validate_asan_ctest.log 2>&1
+    && ctest --test-dir build-validate-asan -j 3 --output-on-failure >/tmp/local_validate_asan_ctest.log 2>&1
 then
     echo "OK - see /tmp/local_validate_asan_ctest.log for the full test list"
 else
@@ -97,7 +97,7 @@ if ! command -v clang-tidy >/dev/null 2>&1; then
 else
     # Reuses the Release build's compile_commands.json (CMAKE_EXPORT_COMPILE_COMMANDS
     # is on project-wide), so this must run after step 2.
-    SOURCES="Source/PluginProcessor.cpp Source/PluginEditor.cpp Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp"
+    SOURCES="Source/PluginProcessor.cpp Source/PluginEditor.cpp Source/dsp/HelixEngine.cpp Source/dsp/HelixPropagation.cpp Source/dsp/HeadModel.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp"
     if clang-tidy -p build-validate-release $SOURCES >/tmp/local_validate_clang_tidy.log 2>&1; then
         if grep -qE "warning:|error:" /tmp/local_validate_clang_tidy.log; then
             fail "clang-tidy found findings (log: /tmp/local_validate_clang_tidy.log)"

@@ -22,6 +22,18 @@ commercial license and leaves JUCE's splash-screen requirement at its
 default (enabled) so it stays compliant with the free tiers; only disable it
 if you hold a paid JUCE license that permits doing so.
 
+## Head measurements (KEMAR)
+
+`Resources/kemar.bin` is derived from B. Gardner and K. Martin, "HRTF
+Measurements of a KEMAR Dummy-Head Microphone", MIT Media Lab Perceptual
+Computing Technical Report #280, 1994. Its terms: "This data is Copyright 1994
+by the MIT Media Laboratory. It is provided free with no restrictions on use,
+provided the authors are cited when the data is used in any research or
+commercial application." The citation is shown in the plugin (tooltip of the
+title); keep it there, and in the documentation of anything you distribute.
+
+## DNA Orbit itself
+
 DNA Orbit's own source code (everything under `Source/` and `Tests/`) is
 provided as-is; add your preferred license text for that code separately
 before distributing.

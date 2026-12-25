@@ -3,20 +3,13 @@
  * through real factory presets, so the effect can be listened to rather
  * than only reasoned about from the code.
  *
- * Three sources, each matched to the preset built for that material: a
- * sustained pad, a "vocal-ish" tone, and a strummed guitar chord. All
- * three start mono-centred (L == R), so every bit of width and movement
- * in the wet file is the effect's doing and nothing else.
+ * Three sources: a sustained pad, a "vocal-ish" tone, and a strummed guitar
+ * chord. All start mono-centred (L == R), so every bit of width and movement in
+ * the wet file is the DNA's doing.
  *
- * These are synthesized proxies, not recordings. They are useful for
- * hearing what the effect *does* to a given kind of material - sustained
- * versus decaying, harmonically simple versus dense - and useless as
- * evidence about how the plugin sits in a real mix. Real-material
- * listening stays on the MANUAL_REQUIRED.md list.
- *
- * Clip lengths are derived from each preset's own revolution time rather
- * than picked round: below roughly two full revolutions the motion reads
- * as a fixed off-centre image instead of as motion.
+ * They are synthesized proxies, not recordings: good for hearing what the
+ * plugin does to a kind of material, useless as evidence of how it sits in a
+ * real mix. Real-material listening stays on the MANUAL_REQUIRED.md list.
  *
  * Not part of the shipped plugin - build with -DDNA_ORBIT_BUILD_TOOLS=ON.
  */
@@ -31,36 +24,10 @@
 #include <vector>
 
 #include "Presets.h"
-#include "dsp/HelixEngine.h"
-
-using namespace dnaorbit::dsp;
+#include "PluginProcessor.h"
 
 namespace
 {
-    HelixEngine::Parameters toEngineParameters (const dnaorbit::presets::Preset& preset)
-    {
-        HelixEngine::Parameters p;
-        p.rateHz           = preset.rateHz;
-        p.radius01         = preset.radius / 100.0f;
-        p.depth01          = preset.depth / 100.0f;
-        p.symmetry01       = preset.symmetry / 100.0f;
-        p.twistMs          = preset.twist;
-        p.core01           = preset.core / 100.0f;
-        p.nullCore         = preset.nullCore;
-        p.mix01            = preset.mix / 100.0f;
-        p.outputDb         = preset.output;
-        p.autoGain         = preset.autoGain;
-        p.stereoPreserve01 = preset.stereoPreserve / 100.0f;
-        p.bassAnchorHz     = preset.bassAnchorHz;
-        p.character        = preset.character;
-        p.phaseMode        = preset.phaseMode;
-        p.startPhaseDeg    = preset.startPhaseDeg;
-        p.clockwise        = preset.clockwise;
-        p.softBypass       = preset.softBypass;
-        p.monoPreview      = preset.monoPreview;
-        return p;
-    }
-
     // A simple additive pad (a four-note chord), mono-centred (L==R) so any
     // width/motion heard afterwards is entirely the effect's doing. Fades
     // in/out to avoid clicks at the start/end of the clip.
@@ -264,10 +231,10 @@ namespace
         fillSource (source, sampleRate);
         writeWav (outputDir.getChildFile (baseName + "_1_dry.wav"), source, sampleRate);
 
-        HelixEngine engine;
-        engine.prepare (sampleRate, blockSize, 2);
-        auto params = toEngineParameters (preset);
-        engine.primeParameters (params); // snap immediately - a short clip has no time to fade in
+        DNAOrbitAudioProcessor processor;
+        dnaorbit::presets::apply (processor.apvts, preset);
+        processor.prepareToPlay (sampleRate, blockSize);
+        juce::MidiBuffer midi;
 
         juce::AudioBuffer<float> wet (2, numSamples);
         for (int start = 0; start < numSamples; start += blockSize)
@@ -276,7 +243,7 @@ namespace
             juce::AudioBuffer<float> block (2, n);
             block.copyFrom (0, 0, source, 0, start, n);
             block.copyFrom (1, 0, source, 1, start, n);
-            engine.process (block, 2);
+            processor.processBlock (block, midi);
             wet.copyFrom (0, start, block, 0, 0, n);
             wet.copyFrom (1, start, block, 1, 0, n);
         }
@@ -293,20 +260,13 @@ int main (int argc, char** argv)
     outputDir.createDirectory();
 
     constexpr double sampleRate = 48000.0;
+    const juce::ScopedJuceInitialiser_GUI juceInit;
 
-    // "パッドを回す" (rotate a pad)
-    // Durations are set from each preset's own revolution time, not picked
-    // round: at 0.18Hz one orbit takes 5.6s, so an 8s clip only ever showed
-    // 1.4 turns and the earlier vocal clip (6s at 0.13Hz) did not even
-    // complete one. Roughly two full revolutions is the minimum for the
-    // motion to read as motion rather than as a fixed off-centre image.
-    renderPair (outputDir, "pad_rotate", fillPad, dnaorbit::presets::named ("パッドを回す"), sampleRate, 12.0);
-
-    // "ボーカルを広げる" (widen a vocal), 0.13Hz -> 7.7s/rev
-    renderPair (outputDir, "vocal_widen", fillVocalish, dnaorbit::presets::named ("ボーカルを広げる"), sampleRate, 16.0);
-
-    // "ギターに揺らぎ" (add movement to a guitar), 0.11Hz -> 9.1s/rev
-    renderPair (outputDir, "guitar_sway", fillGuitar, dnaorbit::presets::named ("ギターに揺らぎ"), sampleRate, 18.0);
+    // Long enough for several turns each: less reads as a fixed image.
+    using dnaorbit::presets::named;
+    renderPair (outputDir, "pad", fillPad, named ("本物のDNA"), sampleRate, 12.0);
+    renderPair (outputDir, "vocal", fillVocalish, named ("本物のDNA"), sampleRate, 12.0);
+    renderPair (outputDir, "guitar", fillGuitar, named ("本物のDNA"), sampleRate, 18.0);
 
     std::printf ("Done. Files written to: %s\n", outputDir.getFullPathName().toRawUTF8());
     return 0;

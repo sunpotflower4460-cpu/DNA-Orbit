@@ -2,10 +2,10 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
+#include <functional>
 #include <vector>
 
 #include "../dsp/HelixEngine.h"
-#include "HelixHistory.h"
 #include "../EditHistory.h"
 #include "Projection3D.h"
 #include "SphereSprite.h"
@@ -13,35 +13,33 @@
 namespace dnaorbit::ui
 {
     /**
-     * The 3D double-helix visualiser.
+     * The DNA the sound is travelling through, drawn from the very geometry the
+     * engine computes with (dsp/DnaGeometry.h): every phosphate that sounds is a
+     * bead here, at its true proportions, and it lights up as strongly as it is
+     * still carrying sound.
      *
-     * Real 3D geometry, perspective projection, depth sorting and lighting, all
-     * rasterised through JUCE's normal 2D API - which on Windows is Direct2D and
-     * on macOS is CoreGraphics, so this is GPU-composited without ever creating an
-     * OpenGL context (and therefore without the context-loss and DAW-conflict
-     * failure modes that come with one).
+     * Rasterised through JUCE's 2D API (Direct2D, CoreGraphics), so there is no
+     * OpenGL context to lose.
      *
-     * The helix is the true time-history of the two strands' (x, z) positions, so
-     * the DNA shape is a consequence of the physics rather than a decoration, and
-     * the running midpoint of the two strands is exactly the centre axis.
-     *
-     * It is also a control: dragging sets Radius (horizontally) and Depth
-     * (vertically), the wheel sets Rate, and a double click resets the first two.
+     * It is also a control: dragging sets the size (vertically) and the trail
+     * (horizontally), the wheel sets the rate, a double click resets the first two.
      */
     class HelixView3D : public juce::Component,
                         public juce::SettableTooltipClient,
                         private juce::Timer
     {
     public:
-        explicit HelixView3D (dnaorbit::dsp::HelixEngine& engineToWatch);
+        using Geometry = dnaorbit::dsp::HelixPropagation::Geometry;
+
+        HelixView3D (dnaorbit::dsp::HelixEngine& engineToWatch, std::function<Geometry()> geometrySource);
         ~HelixView3D() override;
 
         /** Makes the view draggable. The parameters must outlive it. */
-        void setControlledParameters (juce::RangedAudioParameter* radius, juce::RangedAudioParameter* depth,
+        void setControlledParameters (juce::RangedAudioParameter* size, juce::RangedAudioParameter* trail,
                                       juce::RangedAudioParameter* rate, EditHistory* editHistory);
 
-        /** While bypassed the orbit keeps turning, but you are not hearing it. */
-        void setBypassed (bool shouldLookBypassed);
+        /** While bypassed the DNA keeps moving, but you are not hearing it. */
+        void setBypassed (bool shouldLookBypassed) { bypassed = shouldLookBypassed; }
 
         /** The wheel does nothing while the host decides the rate. */
         void setRateIsInert (bool isInert) noexcept { rateIsInert = isInert; }
@@ -59,12 +57,9 @@ namespace dnaorbit::ui
         void mouseDoubleClick (const juce::MouseEvent&) override;
         void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
-        // --- Readouts, polled by the editor at a low rate ------------------------
-        bool  isAxisLocked() const noexcept { return axisLocked; }
-        float getPanA() const noexcept { return panA; }
-        float getPanB() const noexcept { return panB; }
-        float getCentroidX() const noexcept { return centroidX; }
-        float getPhaseErrorDegrees() const noexcept { return phaseErrorDegrees; }
+        /** How far apart the strands are between left and right, where the listener is.
+            0 closed, 1 as wide as can be; negative with the left input's strand on the right. */
+        float getOpening() const noexcept { return opening; }
         float getCorrelation() const noexcept { return correlation; }
 
         double getAveragePaintMs() const noexcept { return paintTimeEmaMs; }
@@ -79,18 +74,23 @@ namespace dnaorbit::ui
         void rebuildSprites();
         void endDrag();
 
-        /**
-         * Single source of truth for what a quality tier means, so the tier
-         * NUMBER and what it gates can never drift apart.
-         */
+        /** The one place that says what a quality tier means. */
         void applyQualityTier (int tier);
 
+        /** 0..1: how much of the sound a strand still carries at this height, on a dB scale. */
+        float soundAt (int strand, double height) const noexcept;
+
         void buildFrameGeometry();
-        void drawInset (juce::Graphics&) const;
+        void drawListener (juce::Graphics&) const;
+        void drawLabels (juce::Graphics&) const;
+        void drawCrossSection (juce::Graphics&) const;
         void drawDragFeedback (juce::Graphics&) const;
 
         dnaorbit::dsp::HelixEngine& engine;
-        HelixHistory history;
+        std::function<Geometry()> geometrySource;
+        Geometry geometry;
+        double turns = 0.0;
+        bool   hasState = false;
 
         // --- Frame source --------------------------------------------------------
         // Synced to the display when there is one; a plain timer otherwise
@@ -100,63 +100,50 @@ namespace dnaorbit::ui
 
         // --- Cached, size-dependent resources ------------------------------------
         juce::Image background;
-        SpriteLadder ladderA, ladderB;
-        juce::Image glowA, glowB, glowCentre, glowDrift;
-        Projection3D::Fit fit;
+        std::array<SpriteLadder, 2> ladders;
+        std::array<juce::Image, 2> glows;
+        Projection3D camera;
         /** Physical pixels per logical pixel the images above were built for. */
         float renderScale = 1.0f;
 
-        // --- Per-frame geometry, reused so paint() never allocates ----------------
+        // --- Per-frame geometry, reused so paint() rarely allocates ----------------
         static constexpr int numBuckets = 24;
         using Buckets = std::array<juce::Path, (size_t) numBuckets>;
-        Buckets strandPathsA, strandPathsB, highlightPathsA, highlightPathsB, rungPathsA, rungPathsB;
-        juce::Path centreLinePath;
+        std::array<Buckets, 2> strandPaths, highlightPaths, rungPaths;
 
-        struct NodeDraw { juce::Point<float> position; double depth01; double scale; bool strandB; };
-        std::vector<NodeDraw> nodes;
+        struct Bead { juce::Point<float> position; double depth01, scale; int strand; float sound; };
+        std::vector<Bead> beads;
 
         struct RibbonPoint
         {
             juce::Point<float> screen, normal;
             double depth01 = 0.0;
-            float halfWidth = 0.0f;
+            float halfWidth = 0.0f, sound = 0.0f;
         };
-        std::vector<RibbonPoint> pointsA, pointsB;
+        std::array<std::vector<RibbonPoint>, 2> ribbons;
         void addRibbon (std::vector<RibbonPoint>&, Buckets& body, Buckets& highlight) const;
 
-        int  pointStride = 1;      ///< draw every n-th stored sample
-        int  nodeStride = 7;       ///< in stored samples; a multiple of pointStride
+        int  pointsPerTurn = 72;
         bool drawHighlights = true, drawGlow = true;
         int  targetFps = 60;
 
         // Adaptive quality: measured, not guessed.
         double paintTimeEmaMs = 0.0;
-        int framesOverBudget = 0;
-        int framesUnderBudget = 0;
-        int qualityTier = 0;
+        int framesOverBudget = 0, framesUnderBudget = 0, qualityTier = 0;
 
-        // Smoothed on the UI side so the audio thread stays cheap.
-        float smoothedRms = 0.0f;
+        /** Smoothed level of what goes onto each strand, 0..1 on a dB scale. */
+        std::array<float, 2> levels {};
         bool  bypassed = false;
-
-        // Readout state.
-        bool  axisLocked = true;
-        double lockHoldUntilMs = 0.0;
-        float panA = 0.0f, panB = 0.0f, centroidX = 0.0f;
-        float phaseErrorDegrees = 0.0f, correlation = 1.0f;
-
-        /** Centroid positions in orbit units, so a resize cannot displace them. */
-        std::array<juce::Point<float>, 48> insetCentroidTrail {};
-        int insetTrailWrite = 0, insetTrailCount = 0;
+        float opening = 0.0f, correlation = 1.0f;
 
         // --- Direct manipulation ---------------------------------------------------
-        juce::RangedAudioParameter* radiusParameter = nullptr;
-        juce::RangedAudioParameter* depthParameter = nullptr;
+        juce::RangedAudioParameter* sizeParameter = nullptr;
+        juce::RangedAudioParameter* trailParameter = nullptr;
         juce::RangedAudioParameter* rateParameter = nullptr;
         EditHistory* edits = nullptr;
         bool rateIsInert = false, hovering = false, dragging = false;
         juce::Point<float> lastDragPosition;
-        float dragRadius = 0.0f, dragDepth = 0.0f;
+        float dragSize = 0.0f, dragTrail = 0.0f;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HelixView3D)
     };

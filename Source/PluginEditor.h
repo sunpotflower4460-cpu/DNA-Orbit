@@ -19,8 +19,15 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
     void mouseDown (const juce::MouseEvent&) override;
 
-    static constexpr int minWidth = 780, minHeight = 540, maxWidth = 1600, maxHeight = 1100;
+    static constexpr int minWidth = 780, minHeight = 540, maxWidth = 1600, maxHeight = 1200;
     static constexpr int defaultWidth = 940, defaultHeight = 660;
+    /** What unfolding the fine adjustments adds to the window, where the screen has room for it. */
+    static constexpr int foldoutHeight = 224;
+    static constexpr int minHeightUnfolded = 700;
+
+    /** Unfolds or folds away the fine adjustments, as the button does. */
+    void setUnfolded (bool shouldBeUnfolded);
+    bool isUnfolded() const noexcept { return unfolded; }
 
 private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
@@ -50,6 +57,13 @@ private:
         juce::Path icon; ///< in a 16 x 16 box
     };
 
+    /** The bar that folds the fine adjustments in and out: a triangle and a caption. */
+    struct FoldButton : juce::Button
+    {
+        FoldButton() : juce::Button ("fold") {}
+        void paintButton (juce::Graphics&, bool isHighlighted, bool isDown) override;
+    };
+
     /** Shows A and B with the audible one lit. */
     struct AbButton : juce::Button
     {
@@ -65,14 +79,18 @@ private:
     void setUpToggle (juce::ToggleButton&, std::unique_ptr<ButtonAttachment>&, const char* paramID,
                       const juce::String& name, const juce::String& tooltip);
     void setUpHeader();
-    void setUpBasicPage();
-    void setUpDetailPage();
+    void setUpMainControls();
+    void setUpFoldout();
 
     void layOutHeader (juce::Rectangle<int>);
     void layOutKnobs (juce::Rectangle<int> row, std::initializer_list<Knob*>);
-    void layOutDetailPage (juce::Rectangle<int>);
+    void layOutFoldout (juce::Rectangle<int>);
 
-    void showPage (int page);
+    /** Shows or hides what belongs to the foldout, without touching the window. */
+    void showFoldout (bool shouldBeUnfolded);
+
+    /** Child ValueTree holding editor-only state (foldout, window size); see Parameters.h. */
+    juce::ValueTree uiStateTree() const;
     void applyPreset (int presetIndex);
     void stepPreset (int direction);
     void undo();
@@ -93,9 +111,6 @@ private:
 
     float parameterValue (const char* paramID) const;
 
-    /** Child ValueTree holding editor-only state (tab, window size); see Parameters.h. */
-    juce::ValueTree uiStateTree() const;
-
     DNAOrbitAudioProcessor& processorRef;
 
     dnaorbit::ui::DnaLookAndFeel lookAndFeel;
@@ -103,7 +118,7 @@ private:
     dnaorbit::ui::ReadoutPanel readouts;
     juce::TooltipWindow tooltipWindow { this, 600 };
 
-    // --- Header, on both tabs ------------------------------------------------------
+    // --- Header ------------------------------------------------------
     juce::Label titleLabel;
     IconButton previousPresetButton, nextPresetButton, undoButton, redoButton;
     juce::ComboBox presetBox;
@@ -122,24 +137,27 @@ private:
     int currentPresetIndex = -1;
 
     // --- Control panel ----------------------------------------------------------------
-    juce::TextButton basicTabButton, detailTabButton;
-    int currentPage = 0;
+    Knob rateKnob, sizeKnob, trailKnob, outputKnob;
 
-    /** What is driving the orbit right now (spec 03 §3.1 / §3.4). */
+    /** What is driving the motion right now (spec 03 §3.1 / §3.4). */
     juce::Label transportStatusLabel;
 
-    Knob rateKnob, radiusKnob, depthKnob, mixKnob;
+    // --- Foldout --------------------------------------------------------------------------
+    bool unfolded = false;
+    int  heightAddedByFoldout = foldoutHeight;
+    FoldButton foldButton;
+    juce::TextButton realShapeButton;
 
-    juce::Label motionHeading, spaceHeading, mixHeading;
-    Knob symmetryKnob, startPhaseKnob, stereoPreserveKnob, twistKnob, bassAnchorKnob, coreKnob, outputKnob;
-    Choice division, phaseMode, direction, character;
-    juce::ToggleButton syncButton, autoGainButton, nullCoreButton;
-    std::unique_ptr<ButtonAttachment> syncAttachment, autoGainAttachment, nullCoreAttachment;
+    std::array<juce::Label, 4> headings;
+    std::array<int, 3> groupDividers {};
+    int foldoutTop = 0;
 
-    juce::Label warningLabel;
+    Knob strandAngleKnob, pairsPerTurnKnob, riseKnob, strandSpeedKnob, entryKnob, headAmountKnob, headSizeKnob, startPhaseKnob;
+    Choice handedness, readDirection, orientation, division, phaseMode, direction;
+    juce::ToggleButton syncButton, autoGainButton;
+    std::unique_ptr<ButtonAttachment> syncAttachment, autoGainAttachment;
 
     juce::Rectangle<int> panelBounds;
-    std::array<int, 2> groupDividers {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DNAOrbitAudioProcessorEditor)
 };

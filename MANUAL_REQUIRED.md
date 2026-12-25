@@ -33,7 +33,7 @@ listed as **not done**, with the exact command or setup needed to do it.
   ctest --test-dir build -C Release --output-on-failure
   ```
   Not run here. The `M_PI` portability fix (this repo now uses
-  `orbitmath::pi` everywhere instead) was made specifically to reduce risk on
+  its own constant instead, `dna::pi`) was made specifically to reduce risk on
   this platform, but the actual MSVC compile has not been attempted.
 
 ## Validators
@@ -57,135 +57,34 @@ those DAWs installed. This includes: scan, load, editor resize, presets,
 save/reopen project, automation, tempo change, loop, bypass, offline bounce,
 freeze, mono/stereo track routing, multiple instances, remove/reinsert.
 
-One offline-bounce case is worth checking specifically (see
-`docs/commercial-upgrade/decisions/ADR-013-tail-length.md`): bounce a clip
-with **Bass Anchor set near its 20Hz minimum** and confirm the tail is not
-truncated. That setting engages the lowest crossover, whose ringing
-measures about 67ms — longer than the 50ms the plugin used to report to hosts. `getTailLengthSeconds()` is now 0.1 and
-`Tests/TailLengthTests.cpp` pins the measurement, but only a real host can
-confirm the host actually honours the declared tail.
+One offline-bounce case is worth checking: with 鎖での残り at 6 the reported
+tail is about 0.7 s and changes with the shape. Confirm the host does not cut
+the end of a bounce.
 
 ## Manual listening
 
-`docs/commercial-upgrade/08_手動試聴_DAW検証仕様書.md` requires actual
-listening (headphones, stereo speakers, mono fold-down, various source
-material) to judge musical/perceptual quality — comb-filtering character,
-whether fast Motion is nauseating, whether Bass Anchor's crossover sounds
-seamless, whether Character presets feel distinct, whether Stereo Preserve's
-default (70%, see the Phase 2 commit for the reasoning) sounds right across
-real vocal/pad/guitar material. Nothing here substitutes automated DSP tests
-(which do run, and do check the numeric claims — e.g. anti-phase no longer
-silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
+No one who worked on the code could listen to it; everything about the sound is
+measured, not heard. The user approved the direction from prototype samples
+(ADR-021). Still to be judged by ear, on headphones and with real recordings:
 
-- **Factory preset intensity, re-tuned from a user listening report** (see
-  `docs/commercial-upgrade/decisions/ADR-010-preset-intensity.md`): the
-  original shipped presets measured as very nearly mono (width, i.e.
-  1 - L/R correlation, as low as 0.045 for "ボーカルを広げる") on a
-  synthesized pad, and a real listener confirmed this by ear before any
-  measurement was taken. All 5 presets were re-tuned (mostly via Mix, with
-  smaller Radius/Depth/Twist/Core moves) and now measure 0.234-0.648 on the
-  same synthesized source - `Tests/PresetIntensityTests.cpp` pins a
-  minimum-width floor so this can't silently regress. What is NOT yet
-  confirmed by ear:
-  1. Whether the new values are now *too* strong, or still not enough, on
-     real vocal/pad/guitar/drum material rather than a synthesized pad -
-     the width metric is a reasonable proxy but not a substitute for
-     listening across real source material types (see
-     `08_手動試聴_DAW検証仕様書.md`'s input list).
-  2. Whether the ~0.7-0.8dB level dip most presets now show relative to Dry
-     (from the higher Mix, only partly offset by Auto Gain) is audible as
-     a loudness drop when switching a preset on/off, versus masked by Auto
-     Gain as intended.
-  3. "実験:中心を消す" (NULL CORE) specifically dips ~2.9dB in stereo at
-     its new Mix - deliberately left uncompensated (see the ADR for why a
-     flat output trim was tried and rejected: it would also undo the
-     mono-cancellation this preset exists to demonstrate). Whether that
-     stereo dip reads as "the experimental mode has a real cost" (intended)
-     or "sounds broken" (not intended) needs a real ear.
-  `Tools/PresetIntensityAnalysis.cpp` (build with `-DDNA_ORBIT_BUILD_TOOLS=ON`)
-  reproduces the measurements cited in ADR-010 on demand, including sweeps
-  of each parameter individually for further tuning.
+- Whether the plugin matches the approved samples. It is their mirror image:
+  they were left-handed by mistake, and left and right are now swapped.
+- Whether the peaks and dips in the tone (about 5 dB) ever sound metallic, and
+  whether the lift of about 5 dB below 80 Hz suits bass-heavy material.
+- Every preset and every control in the foldout, none of which was heard.
+- 頭の影響 and 頭の大きさ: the measured head is a dummy, not the listener's.
+- Speakers, and the mono fold-down.
+- Changing the shape while playing: 40 ms crossfades are free of clicks and
+  pitch sweeps by measurement.
 
-- **Stereo Preserve default (70%) and high-value character** (see
-  `docs/commercial-upgrade/decisions/ADR-004-stereo-preserve-bed.md`, which
-  supersedes ADR-003's now-abandoned design): Phase 2.5 re-verified Stereo
-  Preserve's physics and found the original `sourceA = M+p*S`/`sourceB = M-p*S`
-  design could bias the *energy-weighted* centre toward one strand for
-  asymmetric input (e.g. L-only) even though the two strands stayed exactly
-  antipodal in *position* — up to 94% of the geometric radius at the shipped
-  70% default for hard-panned material. The current design (both strands
-  always Mid-fed, Side content added as a separate non-orbiting "bed")
-  eliminates that by construction, verified in
-  `Tests/StereoPreserveTests.cpp`. Two things still need real ears rather
-  than automated tests:
-  1. **70% is a candidate, not a confirmed final default.** Pick the value
-     via `08_手動試聴_DAW検証仕様書.md` across real vocal/pad/guitar
-     material, then update `Parameters.h`'s `stereoPreserveDefaultPercent`
-     deliberately (with a commit explaining the listening result), not by
-     guessing further.
-  2. **High Stereo Preserve values (especially with hard-panned or very
-     wide/uncorrelated source material) measurably push the output
-     correlation strongly negative** (see ADR-004's measurement table -
-     down to roughly -0.7 to -0.9 for L-only material at 70-100%). This is
-     the input's own Side content being passed through, not synthesized
-     decorrelation, and the mono-summed level stays essentially unaffected
-     (also measured), but whether it *sounds* natural/wide versus
-     unnaturally phasey at high settings needs a listening judgement this
-     environment cannot make.
-  3. The spec's proposed extra loudness-matching normalizer for this knob
-     (independent of the above) was deliberately NOT implemented, for the
-     reasons in ADR-003/ADR-004 (conflict with schema-1 numerical-regression
-     compatibility at the spec's literal values). If real listening finds
-     moving Stereo Preserve noticeably changes perceived Wet loudness,
-     ADR-003 already has a concrete fallback design (a relative normalizer
-     anchored to 0 dB at 0%) ready to implement as a future ADR.
-  `Tools/StereoPreserveAnalysis.cpp` (build with `-DDNA_ORBIT_BUILD_TOOLS=ON`)
-  reproduces the numeric measurements cited in ADR-004 on demand.
-
-- **Bass Anchor crossover character and default (120Hz)** (see
-  `docs/commercial-upgrade/decisions/ADR-016-phase-exact-bass-anchor.md`):
-  exact reconstruction and the absence of a notch at the default settings are
-  verified numerically, but whether the transition *sounds* seamless on real
-  kick/bass material needs real ears, and 120Hz has not been tuned by
-  listening. **Existing projects that use Bass Anchor will sound different**
-  (the notch around the crossover is gone); check a few.
-- **CPU cost of Bass Anchor + everything else, on real hardware/DAWs, with
-  multiple instances**: ADR-017 moved everything expensive to a 16-sample
-  control rate, which took the benchmark from roughly 234-376 to roughly 85
-  ns/sample in this container. Only the ratio means anything; how many
-  instances a real session can carry has to be measured in one.
-
-  **Spec §11.3's numeric targets cannot be evaluated here, in either
-  direction.** They are: under 0.5% realtime at 48kHz/64 samples with one
-  instance and the editor closed, under a 1% delta with the editor open,
-  stable at 10 instances, no dropouts at 192kHz. `Tools/BenchmarkDSP.cpp`
-  now exists and covers those configurations, but this container is shared
-  and virtualised with no fixed clock — the same build measured 260 and 448
-  ns/sample/instance in one session depending only on what else was
-  compiling at the time. So the figures it prints here neither demonstrate
-  the target is met nor that it is missed; they are not evidence either way.
-  What the tool does give is the thing §11.3 actually asks for
-  ("絶対数値は実機依存のため…前版比の回帰検出を重視する"): run it before and
-  after a change on one machine in one sitting, and the ratio is meaningful.
-  The absolute targets need a quiet, real machine, with the editor-open
-  delta measured in an actual host.
-
-- **Character (Natural/Vivid/Deep) intensity and quality** (see
-  `docs/commercial-upgrade/decisions/ADR-006-character.md`): Vivid/Deep's
-  attenuation/cutoff/delay numbers are new values chosen to progress
-  sensibly from Natural (which is deliberately this plugin's original fixed
-  sound, unchanged), not values verified by listening. Whether Vivid feels
-  meaningfully different from Deep, whether either sounds musically useful
-  rather than just "more filtered," and whether the single-pole cutoff
-  shift is a strong enough spectral cue (the spec's §6.2 high-shelf/
-  presence EQ was deliberately not implemented - see the ADR) all need real
-  ears on real source material.
+- **CPU on real hardware, with several instances.** `DNAOrbitBenchmarkDSP` on
+  this shared container only allows comparisons. Cost grows with 鎖での残り.
 
 - **Host Phase Lock behaviour in a real DAW** (see
   `docs/commercial-upgrade/decisions/ADR-007-host-phase-lock.md`): the PPQ
   math, the 30ms error decay, accuracy at any block size, the crossfade across
   jumps, and offline-bounce determinism are all verified numerically in
-  `Tests/HostPhaseLockTests.cpp` against a synthetic playhead, but none of
+  `Tests/EngineTests.cpp` against a synthetic playhead, but none of
   the following have been checked against a real host transport:
   1. **Loop points.** Whether Host Lock's re-target-every-block design
      actually feels seamless (no audible click/glide) at the exact instant
@@ -196,7 +95,7 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
      right (not too sluggish, not clicky) when a host's tempo changes
      mid-playback or the user scrubs the timeline, since this container has
      no way to drive a real, human-operated transport.
-  3. **Offline bounce reproducibility end-to-end.** `Tests/HostPhaseLockTests.cpp`
+  3. **Offline bounce reproducibility end-to-end.** `Tests/EngineTests.cpp`
      proves determinism for a synthetic identical PPQ sequence fed twice to
      a fresh engine; it does not prove that a real DAW's offline-bounce
      engine actually feeds PPQ deterministically block-to-block (this is a
@@ -215,7 +114,7 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
   that 30ms feels immediate. Also confirm that a bounce with モノ確認 left on
   comes out in stereo (it relies on the host announcing offline rendering).
 
-- **The "what is driving the orbit" status line, with a real host tempo**
+- **The "what is driving the movement" status line, with a real host tempo**
   (see `docs/commercial-upgrade/decisions/ADR-014-inert-control-visibility.md`):
   the Rate knob is ignored entirely when Sync is on and the host supplies a
   tempo or Host Lock is following the song, and the editor says so (the line at
@@ -226,14 +125,6 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
   2. The wording is actually clear to a user rather than merely accurate.
   3. 「曲の位置に追従中」 appears only while the transport is rolling, and
      「再生待ち」 when stopped.
-
-- **Mono Preview real-ear check** (see
-  `docs/commercial-upgrade/decisions/ADR-009-ui-ux-batch.md`): the mono
-  fold-down math and its 30ms ramp are verified numerically in
-  `Tests/MonoPreviewTests.cpp`, but whether it is actually useful as a
-  mono-compatibility check on real, wide-stereo/Stereo-Preserve-heavy
-  material (does it clearly reveal cancellation the way engineers expect
-  from this kind of utility) needs a real listening session.
 
 - **Undo/Redo end-to-end in a real host** (see
   `docs/commercial-upgrade/decisions/ADR-020-edit-history-and-review.md` and
@@ -264,18 +155,15 @@ silencing Wet, Mix-sweep RMS deviation bounds) for actually listening.
      given host's JUCE wrapper interaction actually does that forwarding
      needs checking per DAW.
 
-- **The redesigned editor** (see
-  `docs/commercial-upgrade/decisions/ADR-019-editor-redesign.md`): checked by
-  screenshot and with a simulated mouse on Linux only. Still to check:
+- **The editor** (ADR-019, ADR-022): checked by screenshot and with a simulated
+  mouse on Linux only. Still to check:
   1. macOS and Windows: fonts (Hiragino W3/W6, Yu Gothic UI), HiDPI scaling,
      smoothness of the 3D view, and that nothing is clipped.
-  2. The right-click menu shows the host's own entries in hosts that offer
-     them.
-  3. After clicking a control, the host's space bar still starts and stops
-     playback.
-  4. VoiceOver / Narrator read the controls sensibly.
-- **The six new presets** (ピアノに空気感, ドラムに空間を足す, 背後へ深く沈む,
-  1小節で1周, 拍で刻む, 実験:漂う中心): measured, never listened to.
+  2. **くわしく調整 resizes the plugin window.** Hosts differ in how they honour
+     that; check that the window grows, shrinks, and never cuts off controls.
+  3. The right-click menu shows the host's own entries in hosts that offer them.
+  4. After clicking a control, the host's space bar still starts playback.
+  5. VoiceOver / Narrator read the controls sensibly.
 
 ## Signing, notarization, installers
 
@@ -343,7 +231,8 @@ cmake --build build-werror --target DNAOrbit DNAOrbitTests -j
 
 # clang-tidy (see .clang-tidy for the check list and HeaderFilterRegex):
 clang-tidy -p build Source/PluginProcessor.cpp Source/PluginEditor.cpp \
-    Source/dsp/HelixEngine.cpp Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp
+    Source/dsp/HelixEngine.cpp Source/dsp/HelixPropagation.cpp Source/dsp/HeadModel.cpp \
+    Source/ui/HelixView3D.cpp Source/ui/DnaLookAndFeel.cpp Source/ui/ReadoutPanel.cpp
 ```
 
 Both are clean as of this writing (0 warnings). `Tools/local_validate.sh`
@@ -359,6 +248,5 @@ style-prescriptive to be worth the noise for this project.
 `Tools/RenderShots.cpp` (build with `-DDNA_ORBIT_BUILD_TOOLS=ON`) can
 regenerate current-state screenshots on demand for manual before/after
 comparison; PNGs are not committed to the repository to avoid binary bloat,
-so there is no automated pixel-diff regression gate — only the numeric
-`Tests/BaselineRegressionTests.cpp` fingerprints (RMS/peak/checksum of fixed
-signals) serve as the audio regression baseline described in the QA spec §8.
+so there is no automated pixel-diff regression gate. For the sound, the tests
+compare the output with the theory directly instead of with stored fingerprints.

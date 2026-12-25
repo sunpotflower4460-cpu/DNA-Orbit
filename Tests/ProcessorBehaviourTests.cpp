@@ -116,13 +116,13 @@ namespace
                 DNAOrbitAudioProcessor processor;
                 auto& apvts = processor.apvts;
                 presets::apply (apvts, presets::presets[0]);
-                const float radiusA = get (processor, params::radiusID);
+                const float sizeA = get (processor, params::sizeID);
 
                 ab::toggle (apvts, &processor.edits);
                 expectEquals (ab::activeSlot (apvts), 1);
-                expectWithinAbsoluteError (get (processor, params::radiusID), radiusA, 1.0e-3f, "B starts as a copy of A");
+                expectWithinAbsoluteError (get (processor, params::sizeID), sizeA, 1.0e-3f, "B starts as a copy of A");
 
-                set (processor, params::radiusID, 12.0f);
+                set (processor, params::sizeID, 2.5f);
                 set (processor, params::softBypassID, 1.0f);
                 presets::apply (apvts, presets::presets[4]);
                 set (processor, params::softBypassID, 1.0f);
@@ -144,11 +144,11 @@ namespace
             beginTest ("Copying to the other slot makes both identical");
             {
                 DNAOrbitAudioProcessor processor;
-                set (processor, params::mixID, 77.0f);
+                set (processor, params::trailID, 2.5f);
                 ab::copyActiveToOther (processor.apvts);
-                set (processor, params::mixID, 10.0f);
+                set (processor, params::trailID, 0.5f);
                 ab::toggle (processor.apvts);
-                expectWithinAbsoluteError (get (processor, params::mixID), 77.0f, 0.01f);
+                expectWithinAbsoluteError (get (processor, params::trailID), 2.5f, 0.01f);
             }
 
             beginTest ("Applying a preset is one undo step, including its name");
@@ -167,33 +167,76 @@ namespace
             beginTest ("A preset counts as modified by a small Rate change, but not by bypassing");
             {
                 DNAOrbitAudioProcessor processor;
-                const auto& preset = presets::presets[2]; // 0.09 Hz
+                const auto& preset = presets::presets[2]; // two seconds per turn
                 presets::apply (processor.apvts, preset);
                 set (processor, params::softBypassID, 1.0f);
                 set (processor, params::monoPreviewID, 1.0f);
                 expect (presets::matchesCurrentState (processor.apvts, preset));
-                set (processor, params::rateID, preset.rateHz + 0.02f);
+                set (processor, params::rateID, 0.52f);
                 expect (! presets::matchesCurrentState (processor.apvts, preset));
             }
 
-            beginTest ("Loading a project from before Stereo Preserve leaves nothing to undo");
+            beginTest ("Loading a project leaves nothing to undo");
             {
                 DNAOrbitAudioProcessor processor;
-                auto xml = processor.apvts.copyState().createXml();
-                xml->removeAttribute (params::schemaVersionPropertyID);
-                for (const char* id : { params::stereoPreserveID, params::bassAnchorHzID })
-                    xml->removeChildElement (xml->getChildByAttribute ("id", id), true);
-                juce::MemoryBlock legacy;
-                juce::AudioProcessor::copyXmlToBinary (*xml, legacy);
-
-                DNAOrbitAudioProcessor loaded;
-                loaded.setStateInformation (legacy.getData(), (int) legacy.getSize());
-                expect (! loaded.edits.canUndo());
-                expectWithinAbsoluteError (get (loaded, params::stereoPreserveID), 0.0f, 1.0e-4f);
-                expectWithinAbsoluteError (get (loaded, params::bassAnchorHzID), 20.0f, 1.0e-3f);
+                presets::apply (processor.apvts, presets::presets[3], &processor.edits);
+                juce::MemoryBlock saved;
+                processor.getStateInformation (saved);
+                expect (processor.edits.canUndo());
+                processor.setStateInformation (saved.getData(), (int) saved.getSize());
+                expect (! processor.edits.canUndo());
             }
 
-            beginTest ("The editor opens at its default size, and reopens at the size and tab it was left at");
+            beginTest ("The tail told to the host follows the geometry");
+            {
+                DNAOrbitAudioProcessor processor;
+                const double before = processor.getTailLengthSeconds();
+                set (processor, params::trailID, 6.0f);
+                set (processor, params::sizeID, 3.0f);
+                expectGreaterThan (processor.getTailLengthSeconds(), 5.0 * before);
+            }
+
+            beginTest ("Unfolding the fine adjustments makes the window taller, and folding them away takes that back");
+            {
+                DNAOrbitAudioProcessor processor;
+                using Editor = DNAOrbitAudioProcessorEditor;
+                Editor editor (processor);
+                expect (! editor.isUnfolded());
+                const auto visibleControls = [&editor]
+                {
+                    int count = 0;
+                    for (auto* child : editor.getChildren())
+                        count += child->isVisible() ? 1 : 0;
+                    return count;
+                };
+                const int folded = visibleControls();
+
+                editor.setUnfolded (true);
+                expect (editor.isUnfolded());
+                expect (editor.getHeight() >= Editor::minHeightUnfolded
+                        && editor.getHeight() <= Editor::defaultHeight + Editor::foldoutHeight); // less on a small screen
+                editor.setUnfolded (false);
+                expectEquals (editor.getHeight(), Editor::defaultHeight);
+                editor.setUnfolded (true);
+                expectGreaterThan (visibleControls(), folded + 20);
+                for (const auto& [w, h] : { std::pair { Editor::minWidth, Editor::minHeightUnfolded },
+                                            { Editor::defaultWidth, Editor::defaultHeight + Editor::foldoutHeight },
+                                            { Editor::maxWidth, Editor::maxHeight } })
+                {
+                    editor.setSize (w, h);
+                    checkLayout (editor);
+                }
+
+                editor.setUnfolded (false);
+                expectEquals (visibleControls(), folded);
+                for (const auto& [w, h] : { std::pair { Editor::minWidth, Editor::minHeight }, { Editor::maxWidth, Editor::maxHeight } })
+                {
+                    editor.setSize (w, h);
+                    checkLayout (editor);
+                }
+            }
+
+            beginTest ("The editor opens at its default size, and reopens as it was left");
             {
                 DNAOrbitAudioProcessor processor;
                 {
@@ -225,7 +268,7 @@ namespace
             beginTest ("A small step always moves a knob, even at the bottom of a skewed range");
             {
                 DNAOrbitAudioProcessor processor;
-                for (const char* id : { params::rateID, params::bassAnchorHzID })
+                for (const char* id : { params::rateID, params::sizeID, params::trailID })
                 {
                     auto* p = processor.apvts.getParameter (id);
                     p->setValueNotifyingHost (0.0f);
@@ -249,12 +292,12 @@ namespace
                 });
                 for (int i = 0; i < 300; ++i)
                 {
-                    editor->setSize (900 + i % 50, 700);
+                    editor->setSize (900 + i % 50, 720);
                     // Dragging a knob must not wait for the host's thread.
-                    auto* mix = processor.apvts.getParameter (params::mixID);
-                    mix->beginChangeGesture();
-                    mix->setValueNotifyingHost ((float) (i % 100) / 100.0f);
-                    mix->endChangeGesture();
+                    auto* size = processor.apvts.getParameter (params::sizeID);
+                    size->beginChangeGesture();
+                    size->setValueNotifyingHost ((float) (i % 100) / 100.0f);
+                    size->endChangeGesture();
                     if (i % 20 == 0)
                     {
                         const juce::ScopedLock lock (processor.stateLock);
@@ -263,7 +306,7 @@ namespace
                 }
                 done = true;
                 host.join();
-                expectEquals (editor->getHeight(), 700);
+                expectEquals (editor->getHeight(), 720);
             }
 
             beginTest ("Every displayed value can be typed back in");
@@ -284,6 +327,27 @@ namespace
         }
 
     private:
+        /** Everything visible has room, lies inside the window, and covers nothing else. */
+        void checkLayout (const juce::Component& editor)
+        {
+            juce::Array<juce::Component*> shown;
+            for (auto* child : editor.getChildren())
+                if (child->isVisible() && dynamic_cast<juce::ResizableCornerComponent*> (child) == nullptr
+                    && dynamic_cast<juce::TooltipWindow*> (child) == nullptr)
+                    shown.add (child);
+            const auto describe = [&editor] (const juce::Component* c)
+            {
+                return c->getName() + "/" + c->getTitle() + " " + c->getBounds().toString() + " in " + editor.getLocalBounds().toString();
+            };
+            for (int i = 0; i < shown.size(); ++i)
+            {
+                const auto bounds = shown[i]->getBounds();
+                expect (bounds.getWidth() >= 26 && bounds.getHeight() >= 12 && editor.getLocalBounds().contains (bounds), describe (shown[i]));
+                for (int j = 0; j < i; ++j)
+                    expect (! bounds.intersects (shown[j]->getBounds()), describe (shown[i]) + " overlaps " + describe (shown[j]));
+            }
+        }
+
         static juce::String presetName (juce::AudioProcessorValueTreeState& apvts)
         {
             return apvts.state.getChildWithName (params::uiStateNodeID).getProperty (params::presetNamePropertyID).toString();

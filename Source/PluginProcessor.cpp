@@ -37,26 +37,20 @@ DNAOrbitAudioProcessor::DNAOrbitAudioProcessor()
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMETERS", dnaorbit::params::createParameterLayout())
 {
-    rateHzParam   = apvts.getRawParameterValue (dnaorbit::params::rateID);
-    syncParam     = apvts.getRawParameterValue (dnaorbit::params::syncID);
-    divisionParam = apvts.getRawParameterValue (dnaorbit::params::divisionID);
-    radiusParam   = apvts.getRawParameterValue (dnaorbit::params::radiusID);
-    depthParam    = apvts.getRawParameterValue (dnaorbit::params::depthID);
-    symmetryParam = apvts.getRawParameterValue (dnaorbit::params::symmetryID);
-    twistParam    = apvts.getRawParameterValue (dnaorbit::params::twistID);
-    coreParam     = apvts.getRawParameterValue (dnaorbit::params::coreID);
-    nullCoreParam = apvts.getRawParameterValue (dnaorbit::params::nullCoreID);
-    mixParam      = apvts.getRawParameterValue (dnaorbit::params::mixID);
-    outputParam   = apvts.getRawParameterValue (dnaorbit::params::outputID);
-    autoGainParam = apvts.getRawParameterValue (dnaorbit::params::autoGainID);
-    stereoPreserveParam = apvts.getRawParameterValue (dnaorbit::params::stereoPreserveID);
-    bassAnchorHzParam   = apvts.getRawParameterValue (dnaorbit::params::bassAnchorHzID);
-    characterParam      = apvts.getRawParameterValue (dnaorbit::params::characterID);
-    phaseModeParam      = apvts.getRawParameterValue (dnaorbit::params::phaseModeID);
-    startPhaseParam     = apvts.getRawParameterValue (dnaorbit::params::startPhaseID);
-    directionParam      = apvts.getRawParameterValue (dnaorbit::params::directionID);
-    softBypassParam     = apvts.getRawParameterValue (dnaorbit::params::softBypassID);
-    monoPreviewParam    = apvts.getRawParameterValue (dnaorbit::params::monoPreviewID);
+    using namespace dnaorbit::params;
+    const std::pair<std::atomic<float>**, const char*> links[] = {
+        { &rateHzParam, rateID }, { &syncParam, syncID }, { &divisionParam, divisionID },
+        { &phaseModeParam, phaseModeID }, { &startPhaseParam, startPhaseID }, { &directionParam, directionID },
+        { &sizeParam, sizeID }, { &trailParam, trailID },
+        { &strandAngleParam, strandAngleID }, { &pairsPerTurnParam, pairsPerTurnID }, { &riseParam, riseID },
+        { &handednessParam, handednessID }, { &strandSpeedParam, strandSpeedID }, { &entryParam, entryID },
+        { &readDirectionParam, readDirectionID }, { &orientationParam, orientationID },
+        { &headAmountParam, headAmountID }, { &headSizeParam, headSizeID },
+        { &outputParam, outputID }, { &autoGainParam, autoGainID },
+        { &softBypassParam, softBypassID }, { &monoPreviewParam, monoPreviewID },
+    };
+    for (const auto& [destination, id] : links)
+        *destination = apvts.getRawParameterValue (id);
 }
 
 void DNAOrbitAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -64,12 +58,7 @@ void DNAOrbitAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     engine.prepare (sampleRate, samplesPerBlock, getTotalNumOutputChannels());
     bypassScratchBuffer.setSize (2, samplesPerBlock, false, false, true);
 
-    // Without this, every SmoothedValue starts this session at its default
-    // current value of 0 and only reaches the host's actual settings by
-    // ramping toward them once processBlock() calls setParameters() - so
-    // Output, Mix, and everything else would audibly fade in from silence
-    // over the first smoothing window after every prepareToPlay() (plugin
-    // load, sample-rate or buffer-size change).
+    // In one step, or everything would audibly ramp in after every prepare.
     engine.primeParameters (currentParameterSnapshot());
 }
 
@@ -81,8 +70,8 @@ void DNAOrbitAudioProcessor::releaseResources()
 void DNAOrbitAudioProcessor::reset()
 {
     // Hosts call this to drop tails (e.g. on a transport stop or before a
-    // bounce); without it the delay lines and crossover would leak the end of
-    // the previous take into the start of the next one.
+    // bounce); without it the delay lines would leak the end of the previous
+    // take into the start of the next one.
     engine.reset();
 }
 
@@ -128,6 +117,29 @@ DNAOrbitAudioProcessor::HostTransport DNAOrbitAudioProcessor::readHostTransport(
     return host;
 }
 
+dnaorbit::dsp::HelixPropagation::Geometry DNAOrbitAudioProcessor::currentGeometry() const noexcept
+{
+    dnaorbit::dsp::HelixPropagation::Geometry g;
+    g.shape.strandAngle  = (double) strandAngleParam->load();
+    g.shape.pairsPerTurn = (double) pairsPerTurnParam->load();
+    g.shape.rise         = (double) riseParam->load();
+    g.shape.rightHanded  = handednessParam->load() < 0.5f;
+    g.radius             = (double) sizeParam->load();
+    g.trailTurns         = (double) trailParam->load();
+    g.speedRatio         = (double) strandSpeedParam->load();
+    g.entryTurns         = (double) entryParam->load();
+    g.readingDirection   = readDirectionParam->load() < 0.5f;
+    g.tunnel             = orientationParam->load() > 0.5f;
+    g.head               = (double) headAmountParam->load() / 100.0;
+    g.headRadius         = (double) headSizeParam->load() / 200.0;
+    return g;
+}
+
+double DNAOrbitAudioProcessor::getTailLengthSeconds() const
+{
+    return dnaorbit::dsp::HelixPropagation::tailSeconds (currentGeometry());
+}
+
 dnaorbit::dsp::HelixEngine::Parameters DNAOrbitAudioProcessor::currentParameterSnapshot() const noexcept
 {
     // (int) of a NaN float is undefined behaviour, so guard before casting
@@ -148,21 +160,12 @@ dnaorbit::dsp::HelixEngine::Parameters DNAOrbitAudioProcessor::currentParameterS
     p.rateHz = syncOn && hasTempo
              ? (float) dnaorbit::params::syncedRateHz (host.bpm, division, host.quarterNotesPerBar)
              : rateHzParam->load();
-    p.radius01   = radiusParam->load()   / 100.0f;
-    p.depth01    = depthParam->load()    / 100.0f;
-    p.symmetry01 = symmetryParam->load() / 100.0f;
-    p.twistMs    = twistParam->load();
-    p.core01     = coreParam->load()     / 100.0f;
-    p.nullCore   = nullCoreParam->load() > 0.5f;
-    p.mix01      = mixParam->load()      / 100.0f;
-    p.outputDb   = outputParam->load();
-    p.autoGain   = autoGainParam->load() > 0.5f;
-    p.stereoPreserve01 = stereoPreserveParam->load() / 100.0f;
-    p.bassAnchorHz     = bassAnchorHzParam->load();
-    p.character      = choiceIndex (characterParam, 0);
-    p.phaseMode      = choiceIndex (phaseModeParam, 0);
-    p.startPhaseDeg  = startPhaseParam->load();
-    p.clockwise      = directionParam->load() < 0.5f; // choice index 0 = CW
+    p.forwards      = directionParam->load() < 0.5f;
+    p.geometry      = currentGeometry();
+    p.outputDb      = outputParam->load();
+    p.autoGain      = autoGainParam->load() > 0.5f;
+    p.phaseMode     = choiceIndex (phaseModeParam, 0);
+    p.startPhaseDeg = startPhaseParam->load();
 
     p.hostIsPlaying      = host.isPlaying;
     p.hostHasPpq         = host.hasPpq;
@@ -217,13 +220,9 @@ void DNAOrbitAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buf
     const int totalNumOutputChannels = getTotalNumOutputChannels();
     const int numSamples = buffer.getNumSamples();
 
-    // Keep the engine's internal state (orbit phase, smoothers, filter/delay
-    // state, and the atomics the 3D visualiser reads) advancing while
-    // bypassed, instead of freezing it. Without this, un-bypassing resumes
-    // from a stale phase - a jump the host's own bypass toggle can make
-    // audible - and the helix view appears to simply stop while bypassed.
-    // This runs the real DSP on a scratch copy so the actual output stays an
-    // exact dry passthrough; only bypassScratchBuffer is written here.
+    // Keep the engine running on a scratch copy, so that un-bypassing does not
+    // resume from a stale position and the view does not freeze. The output
+    // itself stays an exact dry pass-through.
     //
     // bypassScratchBuffer is sized once in prepareToPlay() and never resized
     // on the audio thread. If a host ever hands us a block larger than it
@@ -274,38 +273,21 @@ void DNAOrbitAudioProcessor::setStateInformation (const void* data, int sizeInBy
     if (! xmlState->hasTagName (apvts.state.getType()))
         return;
 
-    // A project saved before this property existed has no schemaVersion at
-    // all - that is, by definition, schema 1 (today's format when the
-    // property was introduced), not "whatever the current version is".
     // Read before replaceState: the source XML is the ground truth for what
-    // was actually saved, not any value already sitting on the live
-    // apvts.state.
+    // was actually saved.
     loadedSchemaVersion = xmlState->getIntAttribute (dnaorbit::params::schemaVersionPropertyID,
                                                       dnaorbit::params::legacyUnversionedSchema);
 
     apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
     migrateLegacyUiState (apvts.state);
 
-    // Stereo Preserve did not exist before schema 2: a schema-1 save has no
-    // stereoPreserve PARAM node at all, so APVTS already fell back to the
-    // parameter's declared (current-product) default of 70% via
-    // replaceState() above. Force it to 0% instead so a pre-existing project
-    // reproduces its original sound exactly - see the schema-version doc
-    // comment in Parameters.h and Tests/BaselineRegressionTests.cpp.
-    if (loadedSchemaVersion < dnaorbit::params::stereoPreserveIntroducedInSchema)
+    // Values of parameters that no longer exist would otherwise be saved again
+    // forever. (Everything that still exists keeps its value: see ADR-022.)
+    for (int i = apvts.state.getNumChildren(); --i >= 0;)
     {
-        if (auto* stereoPreserve = apvts.getParameter (dnaorbit::params::stereoPreserveID))
-            stereoPreserve->setValueNotifyingHost (stereoPreserve->convertTo0to1 (dnaorbit::params::stereoPreserveLegacyPercent));
-    }
-
-    // Same reasoning for Bass Anchor: a save from before schema 3 has no
-    // bassAnchorHz PARAM node, so it is force-set to 20Hz (the exact DSP
-    // bypass value - see HelixEngine::process()) rather than the current
-    // product default.
-    if (loadedSchemaVersion < dnaorbit::params::bassAnchorIntroducedInSchema)
-    {
-        if (auto* bassAnchor = apvts.getParameter (dnaorbit::params::bassAnchorHzID))
-            bassAnchor->setValueNotifyingHost (bassAnchor->convertTo0to1 (dnaorbit::params::bassAnchorLegacyHz));
+        const auto id = apvts.state.getChild (i).getProperty ("id").toString();
+        if (id.isNotEmpty() && apvts.getParameter (id) == nullptr)
+            apvts.state.removeChild (i, nullptr);
     }
 
     edits.clear(); // loading is not an edit

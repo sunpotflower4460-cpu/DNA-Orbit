@@ -10,6 +10,7 @@
 
 ## 状態
 
+- 廃止(対象の方式をADR-022で削除した。以下は当時の記録)
 - Superseded by ADR-004
 
 **2026-07-30 追記**: 本ADRが採用した`sourceA = M + p*S` / `sourceB = M - p*S`
