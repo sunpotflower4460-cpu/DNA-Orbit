@@ -322,12 +322,13 @@ namespace dnaorbit::ui
 
         // --- Base pairs: the very ones the engine lets sound
         const double middle = turns * shape.pairsPerTurn, half = reach / pitch * shape.pairsPerTurn;
-        for (double pair = std::ceil (middle - half); pair <= middle + half; pair += 1.0)
+        const auto lastPair = (juce::int64) std::floor (middle + half);
+        for (auto pair = (juce::int64) std::ceil (middle - half); pair <= lastPair; ++pair)
         {
             std::array<Bead, 2> ends;
             for (int strand = 0; strand < 2; ++strand)
             {
-                const auto at = dna::phosphate (shape, strand, pair, turns);
+                const auto at = dna::phosphate (shape, strand, (double) pair, turns);
                 const auto projected = camera.project (at.x, at.y, at.z);
                 ends[(size_t) strand] = { { (float) projected.x, (float) projected.y }, Projection3D::depth01 (at.y),
                                           projected.scale, strand, soundAt (strand, at.z) };

@@ -296,7 +296,9 @@ you distribute**.
 - The Standalone build shows a still picture without an audio device.
 - Presets are not exposed as host programs. The interface is Japanese only and
   needs a Japanese font (on Linux: `fonts-noto-cjk`).
-- CPU use grows with 鎖での残り, as more phosphates are heard at once.
+- It needs far more CPU than the old engine: every phosphate is followed to
+  each ear. On the shared development container, one instance took about 4-6 %
+  of a core at 48 kHz by default, and up to about 19 % with 鎖での残り at 6.
 
 ### Developer tools
 
